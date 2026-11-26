@@ -95,6 +95,8 @@ Do not put the password values in source files, workflow inputs, chat, or comman
 
 The Terraform state is remote and locked by the GCS backend. Re-running `deploy` with the same settings does not replace VMs or rebuild application images when source/configuration have not changed. The `plan` and `deploy` actions can be used to demonstrate initial creation and subsequent configuration/application updates. Keep the same environment and VM names when updating an existing environment.
 
+If resources already exist but the remote Terraform state is empty, do not run `deploy` repeatedly. Run the workflow once with `run_mode=recover_state` and the exact same environment, VM names, region, and zone used to create those resources. This imports the existing resources into the remote state and produces a plan without applying it. Review that plan before running `deploy`.
+
 ## Operations, backups, and restore
 
 Use the GCP Console or authenticated `gcloud` commands to inspect VM status and logs. SSH is not open to the public internet:

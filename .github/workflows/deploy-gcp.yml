@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "Plan only, apply infrastructure and deploy, or destroy"
+        description: "Plan, recover existing Terraform state, deploy, or destroy"
         required: true
         type: choice
         options:
           - plan
+          - recover_state
           - deploy
           - destroy
         default: plan
@@ -165,6 +166,75 @@ jobs:
           set -euo pipefail
           terraform fmt -check -recursive
           terraform validate
+
+      - name: Import existing infrastructure into remote Terraform state
+        if: inputs.run_mode == 'recover_state'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tf() {
+            terraform -chdir=infra/terraform "$@"
+          }
+          import_existing() {
+            local address="$1"
+            local resource_id="$2"
+            if tf state list | grep -Fqx "$address"; then
+              echo "Already tracked: $address"
+              return
+            fi
+            tf import -input=false "$address" "$resource_id"
+          }
+
+          PROJECT="$TF_VAR_project_id"
+          ENVIRONMENT="$TF_VAR_environment"
+          REGION="$TF_VAR_region"
+          ZONE="$TF_VAR_zone"
+          APP_VM="$TF_VAR_app_vm_name"
+          DB_VM="$TF_VAR_db_vm_name"
+          VM_SERVICE_ACCOUNT="kubeshop-${ENVIRONMENT}-vm@${PROJECT}.iam.gserviceaccount.com"
+          NETWORK="kubeshop-${ENVIRONMENT}-network"
+          SUBNET="kubeshop-${ENVIRONMENT}-subnet"
+          BACKUP_BUCKET="kubeshop-${PROJECT}-${ENVIRONMENT}-bk"
+          DB_DISK="kubeshop-${ENVIRONMENT}-mongo-data"
+
+          for service in \
+            compute.googleapis.com \
+            iam.googleapis.com \
+            iamcredentials.googleapis.com \
+            iap.googleapis.com \
+            oslogin.googleapis.com \
+            cloudresourcemanager.googleapis.com \
+            serviceusage.googleapis.com \
+            sts.googleapis.com \
+            storage.googleapis.com; do
+            import_existing \
+              "google_project_service.required[\"${service}\"]" \
+              "${PROJECT}/${service}"
+          done
+
+          import_existing google_compute_network.kubeshop \
+            "projects/${PROJECT}/global/networks/${NETWORK}"
+          import_existing google_compute_subnetwork.kubeshop \
+            "projects/${PROJECT}/regions/${REGION}/subnetworks/${SUBNET}"
+          import_existing google_service_account.vm \
+            "projects/${PROJECT}/serviceAccounts/${VM_SERVICE_ACCOUNT}"
+          import_existing google_storage_bucket.backups "$BACKUP_BUCKET"
+          import_existing google_compute_disk.db_data \
+            "projects/${PROJECT}/zones/${ZONE}/disks/${DB_DISK}"
+
+          for firewall in http iap-ssh mongo app-egress-gateway; do
+            import_existing "google_compute_firewall.${firewall//-/_}" \
+              "projects/${PROJECT}/global/firewalls/kubeshop-${ENVIRONMENT}-${firewall}"
+          done
+
+          import_existing google_compute_instance.app \
+            "projects/${PROJECT}/zones/${ZONE}/instances/${APP_VM}"
+          import_existing google_compute_instance.db \
+            "projects/${PROJECT}/zones/${ZONE}/instances/${DB_VM}"
+          import_existing google_compute_route.db_egress_via_app \
+            "projects/${PROJECT}/global/routes/kubeshop-${ENVIRONMENT}-db-egress"
+          import_existing google_storage_bucket_iam_member.vm_backup_writer \
+            "b/${BACKUP_BUCKET} roles/storage.objectUser serviceAccount:${VM_SERVICE_ACCOUNT}"
 
       - name: Plan infrastructure changes
         working-directory: infra/terraform
