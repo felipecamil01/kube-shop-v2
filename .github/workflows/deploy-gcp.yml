@@ -191,12 +191,19 @@ jobs:
           APP_VM="$(terraform -chdir=infra/terraform output -raw app_vm_name)"
           DB_VM="$(terraform -chdir=infra/terraform output -raw db_vm_name)"
           ZONE="${TF_VAR_zone}"
-          gcloud compute ssh "$APP_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --quiet --command="true"
-          gcloud compute ssh "$DB_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --quiet --command="true"
+          mkdir -p "$HOME/.ssh" "$RUNNER_TEMP/ssh"
+          chmod 700 "$HOME/.ssh" "$RUNNER_TEMP/ssh"
+          ssh-keygen -q -t rsa -b 3072 -N "" \
+            -C "$GCP_DEPLOYER_SERVICE_ACCOUNT" \
+            -f "$HOME/.ssh/google_compute_engine"
+          gcloud compute os-login ssh-keys add \
+            --key-file="$HOME/.ssh/google_compute_engine.pub" \
+            --ttl=1h \
+            --project="$TF_VAR_project_id"
           OS_USER="$(gcloud compute os-login describe-profile --project="$TF_VAR_project_id" --format='value(posixAccounts[0].username)')"
           [[ -n "$OS_USER" ]] || { echo "::error::Could not determine the OS Login user."; exit 1; }
-          mkdir -p "$RUNNER_TEMP/ssh"
-          chmod 700 "$RUNNER_TEMP/ssh"
+          gcloud compute ssh "$APP_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --ssh-key-file="$HOME/.ssh/google_compute_engine" --quiet --command="true"
+          gcloud compute ssh "$DB_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --ssh-key-file="$HOME/.ssh/google_compute_engine" --quiet --command="true"
           cat > "$RUNNER_TEMP/ssh/config" <<EOF
           Host $APP_VM $DB_VM
             User $OS_USER
