@@ -20,26 +20,28 @@ The default region and zone are `us-central1` and `us-central1-a`, and both VMs 
 ### 1. Prepare GCP
 
 1. Create a Google Cloud project, attach an active billing account, and ensure the project has no organization policy blocking Compute Engine, IAP, OS Login, service accounts, or Cloud Storage.
-2. Install and initialize the Google Cloud CLI on your Windows machine. Sign in as a user allowed to enable services, create a service account, grant IAM roles, and create a bucket:
+2. Open [Google Cloud Console](https://console.cloud.google.com/) in your browser and launch **Cloud Shell** using the terminal icon. Cloud Shell runs in Google Cloud; nothing needs to be installed on or downloaded to your computer. Sign in there as a user allowed to enable services, create a service account, grant IAM roles, and create a bucket.
+3. In Cloud Shell, select the project and clone this repository:
 
-   ```powershell
-   gcloud auth login
+   ```sh
    gcloud config set project YOUR_PROJECT_ID
+   git clone https://github.com/felipecamil01/kube-shop-v2.git
+   cd kube-shop-v2
    ```
 
-3. Pick a globally unique bucket name for Terraform state. Do not use the backup bucket name; Terraform creates the backup bucket.
-4. Run the bootstrap helper from the repository root:
+   Replace `YOUR_PROJECT_ID` with the project's ID, not its display name. If the repository is private, authenticate Git in Cloud Shell before cloning.
+4. Pick a globally unique bucket name for Terraform state. Do not use the backup bucket name; Terraform creates the backup bucket. Then run the Bash bootstrap helper in Cloud Shell:
 
-   ```powershell
-   $env:GCP_PROJECT_ID = "YOUR_PROJECT_ID"
-   $env:GITHUB_REPOSITORY = "OWNER/REPOSITORY"
-   $env:GCP_TF_STATE_BUCKET = "YOUR_GLOBALLY_UNIQUE_TF_STATE_BUCKET"
-   $env:GCP_REGION = "us-central1"
-   $env:GCP_ZONE = "us-central1-a"
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\gcp-bootstrap.ps1
+   ```sh
+   export GCP_PROJECT_ID="YOUR_PROJECT_ID"
+   export GITHUB_REPOSITORY="felipecamil01/kube-shop-v2"
+   export GCP_TF_STATE_BUCKET="YOUR_GLOBALLY_UNIQUE_TF_STATE_BUCKET"
+   export GCP_REGION="us-central1"
+   export GCP_ZONE="us-central1-a"
+   bash scripts/gcp-bootstrap.sh
    ```
 
-   The helper enables required APIs, creates a private/versioned state bucket, configures a GitHub OIDC provider restricted to this repository's `main` branch, creates a deployment service account, and grants the roles required by Terraform, IAP, and OS Login. It does **not** create a service-account key.
+   The helper enables required APIs, creates a private/versioned state bucket, configures a GitHub OIDC provider restricted to this repository's `main` branch, creates a deployment service account, and grants the roles required by Terraform, IAP, and OS Login. It does **not** create a service-account key. The existing PowerShell helper remains available at `scripts/gcp-bootstrap.ps1` if you already have the Google Cloud CLI installed locally.
 
    The service account needs broad project-level permissions to provision the resources in this teaching project. For a production environment, replace the listed predefined roles with reviewed, least-privilege custom roles and use a separate GCP project.
 
@@ -63,9 +65,9 @@ Create these repository secrets:
 | `MONGO_ROOT_PASSWORD` | Random value of at least 32 characters |
 | `MONGO_APP_PASSWORD` | Different random value of at least 32 characters |
 
-Generate candidate passwords in PowerShell with Node.js, then save the two different values directly as GitHub secrets:
+Generate each candidate password in Cloud Shell, then save the two different values directly as GitHub secrets:
 
-```powershell
+```sh
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
