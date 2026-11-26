@@ -1,0 +1,184 @@
+# Deploy KubeShop on Google Cloud
+
+This deployment uses Terraform, Ansible, Docker Compose, GitHub Actions, and Google Cloud Workload Identity Federation. The workflow is manual-only: opening a pull request or pushing code does not start a cloud deployment.
+
+## Architecture
+
+- One Ubuntu 24.04 Compute Engine VM runs the React/Nginx frontend and Node.js API.
+- A second Ubuntu VM runs authenticated MongoDB 8. Its network interface has no external IP.
+- Both instances share a private VPC. MongoDB TCP/27017 is allowed only from the application VM's network tag. Public traffic reaches only TCP/8080 on the application VM.
+- The database VM has no external IP. Its package/image egress is routed through an idempotent, systemd-managed NAT rule on the application VM; only database-originated HTTP/HTTPS gateway traffic is allowed. This avoids a separate paid Cloud NAT service while keeping MongoDB private.
+- SSH is allowed only through Google's IAP TCP forwarding range. OS Login is enabled; no SSH key or service-account JSON key is stored in the repository.
+- MongoDB's data directory is mounted from its own persistent standard disk. The Compose restart/update process does not remove that disk.
+- A private regional Cloud Storage bucket stores daily compressed backups. The VM service account can write backup objects only to that bucket. A lifecycle rule deletes backups after 30 days.
+- Terraform state is stored in a separate, pre-created, versioned GCS bucket. The bucket name is supplied to the workflow and is not managed or deleted by this Terraform project.
+
+The default region and zone are `us-central1` and `us-central1-a`, and both VMs default to `e2-micro` (2 shared vCPUs and 1 GiB RAM each). The app and database use 10 GB boot disks each; MongoDB also has a separate 10 GB persistent data disk. These defaults minimize resources, but two VMs and a public IPv4 address are not guaranteed to be free.
+
+## One-time setup
+
+### 1. Prepare GCP
+
+1. Create a Google Cloud project, attach an active billing account, and ensure the project has no organization policy blocking Compute Engine, IAP, OS Login, service accounts, or Cloud Storage.
+2. Install and initialize the Google Cloud CLI on your Windows machine. Sign in as a user allowed to enable services, create a service account, grant IAM roles, and create a bucket:
+
+   ```powershell
+   gcloud auth login
+   gcloud config set project YOUR_PROJECT_ID
+   ```
+
+3. Pick a globally unique bucket name for Terraform state. Do not use the backup bucket name; Terraform creates the backup bucket.
+4. Run the bootstrap helper from the repository root:
+
+   ```powershell
+   $env:GCP_PROJECT_ID = "YOUR_PROJECT_ID"
+   $env:GITHUB_REPOSITORY = "OWNER/REPOSITORY"
+   $env:GCP_TF_STATE_BUCKET = "YOUR_GLOBALLY_UNIQUE_TF_STATE_BUCKET"
+   $env:GCP_REGION = "us-central1"
+   $env:GCP_ZONE = "us-central1-a"
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\gcp-bootstrap.ps1
+   ```
+
+   The helper enables required APIs, creates a private/versioned state bucket, configures a GitHub OIDC provider restricted to this repository's `main` branch, creates a deployment service account, and grants the roles required by Terraform, IAP, and OS Login. It does **not** create a service-account key.
+
+   The service account needs broad project-level permissions to provision the resources in this teaching project. For a production environment, replace the listed predefined roles with reviewed, least-privilege custom roles and use a separate GCP project.
+
+### 2. Configure GitHub repository variables and secrets
+
+In **Repository → Settings → Secrets and variables → Actions**, create these repository variables from the bootstrap output:
+
+| Variable | Example |
+|---|---|
+| `GCP_PROJECT_ID` | `my-kubeshop-project` |
+| `GCP_REGION` | `us-central1` |
+| `GCP_ZONE` | `us-central1-a` |
+| `GCP_WIF_PROVIDER` | `projects/123456789/locations/global/workloadIdentityPools/github-actions/providers/github` |
+| `GCP_DEPLOYER_SERVICE_ACCOUNT` | `kubeshop-deployer@my-kubeshop-project.iam.gserviceaccount.com` |
+
+Create these repository secrets:
+
+| Secret | Requirements |
+|---|---|
+| `GCP_TF_STATE_BUCKET` | Exact name of the pre-created Terraform state bucket |
+| `MONGO_ROOT_PASSWORD` | Random value of at least 32 characters |
+| `MONGO_APP_PASSWORD` | Different random value of at least 32 characters |
+
+Generate candidate passwords in PowerShell with Node.js, then save the two different values directly as GitHub secrets:
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Do not put the password values in source files, workflow inputs, chat, or command-line arguments. Rotate both GitHub secrets together if they are ever exposed; changing them after MongoDB has initialized also requires a planned MongoDB user-password rotation.
+
+### 3. Protect the GitHub Free account from unexpected usage
+
+- The workflow uses a standard Ubuntu-hosted runner, has a 45-minute timeout, and creates no GitHub artifacts or caches.
+- It runs only when manually dispatched. The default action is `plan`; choose `deploy` only when you intend to create/update GCP resources.
+- In GitHub billing settings, review the account's included Actions allowance and set the Actions spending limit to **$0** if you want to prevent overage charges. For a private repository, included minutes can be consumed; a zero spending limit may stop Actions after the included allowance is exhausted. For a public repository, standard hosted runner usage is generally free under GitHub's published rules. Recheck the current plan limits before use.
+
+## Deploy and update
+
+1. Push the repository to GitHub and configure the variables/secrets above.
+2. Open **Actions → Deploy KubeShop to GCP → Run workflow**.
+3. Run `plan` first. Review the Terraform plan in the log; this does not create VMs.
+4. Run `deploy` with the desired inputs:
+   - `environment`, application and database VM names;
+   - machine type (`e2-micro` is the least expensive option);
+   - application image/version tag;
+   - whether to apply Ubuntu distribution updates;
+   - optional comma-separated Ubuntu packages.
+5. The workflow applies the saved Terraform plan, establishes IAP/OS Login access, and runs Ansible. Ansible installs Docker, configures the hosts, mounts the MongoDB disk, deploys Compose, runs a functional smoke test, creates a backup, and tests restoration into a temporary database.
+6. The workflow prints the application URL, `http://<app-external-ip>:8080`.
+
+The Terraform state is remote and locked by the GCS backend. Re-running `deploy` with the same settings does not replace VMs or rebuild application images when source/configuration have not changed. The `plan` and `deploy` actions can be used to demonstrate initial creation and subsequent configuration/application updates. Keep the same environment and VM names when updating an existing environment.
+
+## Operations, backups, and restore
+
+Use the GCP Console or authenticated `gcloud` commands to inspect VM status and logs. SSH is not open to the public internet:
+
+```powershell
+gcloud compute ssh kubeshop-app --zone=us-central1-a --tunnel-through-iap
+gcloud compute ssh kubeshop-db --zone=us-central1-a --tunnel-through-iap
+```
+
+Use the actual VM names and zone if they differ from the defaults. On the app VM:
+
+```sh
+cd /opt/kubeshop
+sudo docker compose --project-directory /opt/kubeshop --file /opt/kubeshop/deploy/compose.app.yaml ps
+sudo docker compose --project-directory /opt/kubeshop --file /opt/kubeshop/deploy/compose.app.yaml logs --tail=100
+sudo docker compose --project-directory /opt/kubeshop --file /opt/kubeshop/deploy/compose.app.yaml restart
+curl -fsS http://127.0.0.1:8080/api/health/ready
+```
+
+On the database VM, use the same commands with `deploy/compose.database.yaml` to inspect logs or restart MongoDB. Its data is mounted from the separate persistent disk. The database VM runs a systemd timer at 02:15 UTC. Backups are uploaded to the private GCS bucket, retained there for 30 days, and kept locally for up to 7 days:
+
+```sh
+sudo systemctl status kubeshop-backup.timer
+sudo journalctl -u kubeshop-backup.service --no-pager
+sudo /usr/local/bin/kubeshop-backup
+```
+
+An application deployment also creates a backup and performs a restore check. The check restores the archive under a temporary database name, verifies that at least one order was recovered, and removes that temporary database; it does not overwrite the live database.
+
+To restore a specific backup, first identify the exact object in the backup bucket and then run this on the database VM. **This replaces the live `kubeshop` database contents:**
+
+```sh
+sudo /usr/local/bin/kubeshop-restore \
+  gs://YOUR_BACKUP_BUCKET/daily/kubeshop-YYYYMMDDTHHMMSSZ.archive.gz
+```
+
+The backup bucket name is available from the `backup_bucket` Terraform output and is printed in the workflow logs only as a resource name, not a credential.
+
+## Teardown and data safety
+
+Stopping the VMs reduces compute usage but retains disk, bucket, and other billable resources. An ephemeral public IP can change after restarting the app VM:
+
+```powershell
+gcloud compute instances stop kubeshop-app kubeshop-db --zone=us-central1-a
+gcloud compute instances start kubeshop-app kubeshop-db --zone=us-central1-a
+```
+
+To remove the environment, run the workflow with `run_mode=destroy` and type `DESTROY` in the confirmation field. Terraform's destroy plan deletes the VMs, MongoDB data disk, and backup bucket. The backup bucket is configured with `force_destroy=false`, so first copy or delete its backup objects if it is non-empty; otherwise GCP will reject bucket deletion. The separate Terraform state bucket is deliberately retained. Confirm you have any required database exports before destroying; no Terraform destroy can be undone.
+
+## Cost estimate and limits
+
+This is a low-resource classroom design, **not a zero-cost guarantee**. GCP pricing is usage-, region-, currency-, and account-dependent; checked on **2026-11-25**, the following is a planning estimate in USD for 730 hours/month in `us-central1`, before taxes, credits, and discounts:
+
+| Item | Default usage | Planning estimate |
+|---|---|---:|
+| Compute Engine | Two `e2-micro` VMs, 730 hours each; at most one eligible instance is covered by the Free Tier | About `$6/month` for the second VM, if the first qualifies |
+| Public IPv4 | One in-use external IPv4 for the app VM, about 730 hours | About `$3.65/month` at `$0.005/hour` |
+| Standard persistent disks | 10 GB app boot + 10 GB DB boot + 10 GB DB data | Potentially within the published 30 GB-month Free Tier allowance when all eligibility conditions are met |
+| GCS backups and Terraform state | One regional backup bucket with a 30-day lifecycle; small versioned state bucket | Usage-based; a few GB of backups is typically cents, plus operations |
+| Internet egress | User traffic and image/package downloads | First eligible free allowance may apply; usage above it is billed |
+
+As an order-of-magnitude estimate, expect roughly **$10–15/month** while both default VMs run continuously, before unusually large egress, additional backups, taxes, and any ineligible Free Tier usage. Choosing `e2-small` or `e2-medium`, growing disks, using another region, or exceeding free network limits raises the bill. Eligible new GCP customers may have promotional credits, but those credits are temporary and are not assumed here. A GCP budget/alert is useful but does not stop resources automatically.
+
+Pricing sources (check again immediately before deployment):
+
+- [Compute Engine pricing](https://cloud.google.com/compute/vm-instance-pricing)
+- [Google Cloud Free Tier limits](https://cloud.google.com/free/docs/free-cloud-features)
+- [Disk and image pricing](https://cloud.google.com/compute/disks-image-pricing)
+- [VPC network pricing](https://cloud.google.com/vpc/network-pricing)
+- [Cloud Storage pricing](https://cloud.google.com/storage/pricing)
+- [Google Cloud Pricing Calculator](https://cloud.google.com/products/calculator)
+- [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+## Requirements and evidence checklist
+
+| Requirement | Implementation / evidence |
+|---|---|
+| Terraform infrastructure creation and safe updates | `infra/terraform/`; GCS remote state; workflow plan/apply |
+| Separate app and database VMs | Compute Engine resources and private VPC |
+| Database not publicly exposed | No external DB IP; firewall permits MongoDB only from the app network tag |
+| Ansible idempotent host configuration | `infra/ansible/site.yml`; Docker, OS update toggle, extra packages, Compose |
+| Configurable CI/CD parameters | Manual workflow inputs for environment, VM names/type, image tag, OS updates, packages |
+| Persistent database | Dedicated persistent disk mounted at `/var/lib/kubeshop/mongodb` |
+| Automated backup and tested restoration | Daily systemd timer, private GCS bucket, deployment restore verification |
+| Operational checks | API readiness endpoint, Compose health checks, logs and smoke test |
+| GitHub Free cost control | Manual-only runner, no artifact/cache use, timeout, spending-limit instructions |
+| Final academic submission | Add team names and evidence after the first real cloud deployment; do not claim remote results before they are captured |
+
+The project files can be validated locally, but the first cloud run, GCP billing/IAM setup, GitHub secret configuration, and screenshots/log evidence must be completed from an authorized account. The school submission still needs the team member names and the real execution evidence inserted into its required single PDF. See `README.md` for local application tests.

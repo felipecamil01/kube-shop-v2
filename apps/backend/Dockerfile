@@ -12,6 +12,7 @@ COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --from=dependencies --chown=node:node /app/apps/backend ./apps/backend
 COPY --chown=node:node apps/backend/src ./apps/backend/src
 COPY --chown=node:node scripts/smoke.mjs ./scripts/smoke.mjs
+COPY --chown=node:node scripts/deploy-smoke.mjs ./scripts/deploy-smoke.mjs
 WORKDIR /app/apps/backend
 USER node
 EXPOSE 3000

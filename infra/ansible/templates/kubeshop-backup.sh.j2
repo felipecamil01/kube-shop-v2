@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+project_dir=/opt/kubeshop
+backup_dir=/var/backups/kubeshop
+bucket={{ backup_bucket_name }}
+root_password="$(<"$project_dir/.secrets/mongo-root-password")"
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+archive="$backup_dir/kubeshop-$timestamp.archive.gz"
+temporary="$archive.tmp"
+verify_archive=""
+object_uri="gs://$bucket/daily/$(basename "$archive")"
+
+mkdir -p "$backup_dir"
+chmod 0700 "$backup_dir"
+trap 'rm -f "$temporary" "$verify_archive"' EXIT
+
+docker exec mongodb mongodump \
+  --host 127.0.0.1 \
+  --port 27017 \
+  --username admin \
+  --password "$root_password" \
+  --authenticationDatabase admin \
+  --db kubeshop \
+  --archive | gzip -c > "$temporary"
+
+test -s "$temporary"
+mv "$temporary" "$archive"
+chmod 0600 "$archive"
+gcloud storage cp "$archive" "$object_uri"
+
+if [[ "${1:-}" == "--verify" ]]; then
+  verify_archive="$(mktemp "$backup_dir/verify.XXXXXX.archive.gz")"
+  chmod 0600 "$verify_archive"
+  gcloud storage cp "$object_uri" "$verify_archive"
+
+  gzip -dc "$verify_archive" | docker exec -i mongodb mongorestore \
+    --username admin \
+    --password "$root_password" \
+    --authenticationDatabase admin \
+    --archive \
+    --nsFrom='kubeshop.*' \
+    --nsTo='kubeshop_restore_test.*' \
+    --drop
+
+  count="$(docker exec mongodb mongosh --quiet \
+    --username admin \
+    --password "$root_password" \
+    --authenticationDatabase admin \
+    --eval 'db.getSiblingDB("kubeshop_restore_test").orders.countDocuments()')"
+
+  if [[ ! "$count" =~ ^[0-9]+$ ]] || (( count < 1 )); then
+    echo "Restore verification did not recover any orders." >&2
+    exit 1
+  fi
+
+  docker exec mongodb mongosh --quiet \
+    --username admin \
+    --password "$root_password" \
+    --authenticationDatabase admin \
+    --eval 'db.getSiblingDB("kubeshop_restore_test").dropDatabase()' >/dev/null
+fi
+
+find "$backup_dir" -type f -name 'kubeshop-*.archive.gz' -mtime +7 -delete
+echo "Backup uploaded: $object_uri"
+if [[ "${1:-}" == "--verify" ]]; then
+  echo "Restore verification passed: $count orders recovered in a temporary database."
+fi

@@ -1,0 +1,42 @@
+name: kube-shop-database
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mongodb:
+    image: mongo:8.0.17
+    command: [--bind_ip_all, --wiredTigerCacheSizeGB, "0.25"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_root_password
+      MONGO_INITDB_DATABASE: kubeshop
+      MONGO_APP_USERNAME: kubeshop
+      MONGO_APP_PASSWORD_FILE: /run/secrets/mongo_app_password
+    secrets: [mongo_root_password, mongo_app_password]
+    ports:
+      - "${MONGO_BIND_ADDRESS:?Set MONGO_BIND_ADDRESS to the database private IP}:27017:27017"
+    volumes:
+      - /var/lib/kubeshop/mongodb:/data/db
+      - /var/lib/kubeshop/mongo-config:/data/configdb
+      - ../docker/mongodb/init.js:/docker-entrypoint-initdb.d/10-app-user.js:ro
+      - ../docker/mongodb/healthcheck.js:/opt/healthcheck.js:ro
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, mongosh, --quiet, --file, /opt/healthcheck.js]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging: *logging
+
+secrets:
+  mongo_app_password:
+    file: ../.secrets/mongo-app-password
+  mongo_root_password:
+    file: ../.secrets/mongo-root-password

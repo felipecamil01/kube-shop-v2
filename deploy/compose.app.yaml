@@ -1,0 +1,74 @@
+name: kube-shop-app
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  api:
+    image: kube-shop/api:${APP_VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: apps/backend/Dockerfile
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      APP_VERSION: ${APP_VERSION:-1.0.0}
+      MONGO_HOST: ${MONGO_HOST:?Set MONGO_HOST to the database private IP}
+      MONGO_DATABASE: kubeshop
+      MONGO_AUTH_SOURCE: kubeshop
+      MONGO_USERNAME: kubeshop
+      MONGO_PASSWORD_FILE: /run/secrets/mongo_app_password
+    secrets: [mongo_app_password]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 20s
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/api/health/ready',{signal:AbortSignal.timeout(2500)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+    networks: [web]
+    logging: *logging
+
+  frontend:
+    image: kube-shop/frontend:${APP_VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: apps/frontend/Dockerfile
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks: [web]
+    logging: *logging
+
+networks:
+  web:
+
+secrets:
+  mongo_app_password:
+    file: ../.secrets/mongo-app-password

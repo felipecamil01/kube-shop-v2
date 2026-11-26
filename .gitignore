@@ -9,3 +9,8 @@ coverage/
 test-results/
 playwright-report/
 *.log
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log

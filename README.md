@@ -101,3 +101,9 @@ docker compose down
 Esse comando remove os containers e as redes do projeto, preservando os volumes com os pedidos. Mantenha também a pasta `.secrets/`, pois ela contém as credenciais do banco. A opção `--volumes` remove os dados persistidos.
 
 Para iniciar novamente, execute o comando do passo 5.
+
+## Deploy na Google Cloud
+
+O repositório também inclui uma infraestrutura Terraform e configuração Ansible para duas VMs na GCP, com MongoDB em rede privada, backups em Cloud Storage e deploy manual pelo GitHub Actions. A preparação do projeto, variáveis/secrets necessários, custos estimados, operações e teardown estão em [docs/GCP-DEPLOYMENT.md](./docs/GCP-DEPLOYMENT.md).
+
+O plano padrão usa recursos mínimos, mas duas VMs continuamente ligadas e um endereço IPv4 público não têm custo zero garantido. Revise as estimativas e configure alertas/limites de billing antes de executar `deploy`.

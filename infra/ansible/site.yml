@@ -1,0 +1,508 @@
+---
+- name: Prepare the application VM as a restricted egress gateway
+  hosts: application
+  become: true
+  tasks:
+    - name: Install iptables for database VM egress forwarding
+      ansible.builtin.apt:
+        name: iptables
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable IPv4 forwarding
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: "1"
+        state: present
+        reload: true
+
+    - name: Install idempotent database egress NAT script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/kubeshop-enable-egress-nat
+        owner: root
+        group: root
+        mode: "0750"
+        content: |
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          source_cidr=10.40.0.0/24
+          interface="$(ip -4 route show default | awk 'NR == 1 {print $5}')"
+          if [[ -z "$interface" ]]; then
+            echo "No default network interface is available." >&2
+            exit 1
+          fi
+          iptables -t nat -C POSTROUTING -s "$source_cidr" -o "$interface" -j MASQUERADE 2>/dev/null ||
+            iptables -t nat -A POSTROUTING -s "$source_cidr" -o "$interface" -j MASQUERADE
+          iptables -C FORWARD -s "$source_cidr" -j ACCEPT 2>/dev/null ||
+            iptables -I FORWARD 1 -s "$source_cidr" -j ACCEPT
+          iptables -C FORWARD -d "$source_cidr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
+            iptables -I FORWARD 1 -d "$source_cidr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      notify: Restart egress gateway rules
+
+    - name: Install persistent egress gateway service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubeshop-egress-nat.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=KubeShop database egress gateway firewall rules
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/kubeshop-enable-egress-nat
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart egress gateway rules
+
+    - name: Enable persistent egress gateway service
+      ansible.builtin.systemd:
+        name: kubeshop-egress-nat.service
+        daemon_reload: true
+        enabled: true
+        state: started
+  handlers:
+    - name: Restart egress gateway rules
+      ansible.builtin.systemd:
+        name: kubeshop-egress-nat.service
+        daemon_reload: true
+        state: restarted
+
+- name: Configure private MongoDB server
+  hosts: database
+  become: true
+  vars:
+    project_dir: /opt/kubeshop
+    db_private_ip: "{{ lookup('env', 'DB_PRIVATE_IP') }}"
+    backup_bucket: "{{ lookup('env', 'BACKUP_BUCKET') }}"
+    mongo_root_password: "{{ lookup('env', 'MONGO_ROOT_PASSWORD') }}"
+    mongo_app_password: "{{ lookup('env', 'MONGO_APP_PASSWORD') }}"
+    update_os: "{{ lookup('env', 'UPDATE_OS') | bool }}"
+    extra_packages: "{{ lookup('env', 'EXTRA_PACKAGES').split(',') | map('trim') | reject('equalto', '') | list }}"
+  tasks:
+    - name: Validate deployment secrets and required values
+      ansible.builtin.assert:
+        that:
+          - mongo_root_password | length >= 32
+          - mongo_app_password | length >= 32
+          - mongo_root_password != mongo_app_password
+          - db_private_ip | length > 0
+          - backup_bucket | length > 0
+        fail_msg: "Required deployment secrets or Terraform outputs are missing or invalid."
+      no_log: true
+
+    - name: Validate optional package names
+      ansible.builtin.assert:
+        that:
+          - item is match('^[a-zA-Z0-9.+-]+$')
+        fail_msg: "EXTRA_PACKAGES contains an invalid package name."
+      loop: "{{ extra_packages }}"
+
+    - name: Refresh apt metadata and upgrade OS when requested
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: dist
+      when: update_os
+
+    - name: Install Docker, sync tools, and required host packages
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+          - ca-certificates
+          - curl
+          - gzip
+          - rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install user-selected host packages
+      ansible.builtin.apt:
+        name: "{{ extra_packages }}"
+        state: present
+      when: extra_packages | length > 0
+
+    - name: Configure Google Cloud CLI package source key
+      ansible.builtin.get_url:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        dest: /usr/share/keyrings/cloud.google.asc
+        mode: "0644"
+
+    - name: Configure Google Cloud CLI package source
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main"
+        filename: google-cloud-sdk
+        state: present
+
+    - name: Install Google Cloud CLI for remote backup uploads
+      ansible.builtin.apt:
+        name: google-cloud-cli
+        state: present
+        update_cache: true
+
+    - name: Enable and start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create application directories and private database credentials directory
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ project_dir }}", mode: "0755" }
+        - { path: "{{ project_dir }}/.secrets", mode: "0700" }
+        - { path: /var/backups/kubeshop, mode: "0700" }
+        - { path: /var/lib/kubeshop/mongodb, mode: "0755" }
+        - { path: /var/lib/kubeshop/mongo-config, mode: "0755" }
+
+    - name: Create a filesystem on the dedicated MongoDB data disk if needed
+      community.general.filesystem:
+        dev: /dev/disk/by-id/google-mongodb-data
+        fstype: ext4
+        force: false
+
+    - name: Mount the dedicated MongoDB data disk
+      ansible.posix.mount:
+        path: /var/lib/kubeshop/mongodb
+        src: /dev/disk/by-id/google-mongodb-data
+        fstype: ext4
+        opts: defaults,nofail
+        state: mounted
+
+    - name: Set MongoDB container ownership on the persistent data disk
+      ansible.builtin.file:
+        path: /var/lib/kubeshop/mongodb
+        state: directory
+        owner: "999"
+        group: "999"
+        mode: "0750"
+
+    - name: Set MongoDB container ownership on the configuration directory
+      ansible.builtin.file:
+        path: /var/lib/kubeshop/mongo-config
+        state: directory
+        owner: "999"
+        group: "999"
+        mode: "0750"
+
+    - name: Install MongoDB root credential
+      ansible.builtin.copy:
+        content: "{{ mongo_root_password }}\n"
+        dest: "{{ project_dir }}/.secrets/mongo-root-password"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Install MongoDB application credential
+      ansible.builtin.copy:
+        content: "{{ mongo_app_password }}\n"
+        dest: "{{ project_dir }}/.secrets/mongo-app-password"
+        owner: root
+        group: root
+        mode: "0644"
+      no_log: true
+
+    - name: Synchronize application source and deployment manifests
+      ansible.posix.synchronize:
+        src: "{{ playbook_dir }}/../../"
+        dest: "{{ project_dir }}/"
+        delete: false
+        rsync_opts:
+          - "--checksum"
+          - "--exclude=.git"
+          - "--exclude=.secrets"
+          - "--exclude=.env"
+          - "--exclude=node_modules"
+          - "--exclude=dist"
+          - "--exclude=coverage"
+          - "--exclude=test-results"
+          - "--exclude=docs"
+          - "--exclude=tests"
+          - "--exclude=*.pdf"
+          - "--exclude=README.md"
+          - "--exclude=VALIDATION.md"
+
+    - name: Configure MongoDB private bind address
+      ansible.builtin.copy:
+        content: "MONGO_BIND_ADDRESS={{ db_private_ip }}\n"
+        dest: "{{ project_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Start MongoDB with persistent storage
+      community.docker.docker_compose_v2:
+        project_src: "{{ project_dir }}"
+        files:
+          - deploy/compose.database.yaml
+        state: present
+        pull: missing
+        wait: true
+        wait_timeout: 180
+
+    - name: Install automated database backup script
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/templates/kubeshop-backup.sh.j2"
+        dest: /usr/local/bin/kubeshop-backup
+        owner: root
+        group: root
+        mode: "0750"
+      vars:
+        backup_bucket_name: "{{ backup_bucket }}"
+
+    - name: Install automated database restore script
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/templates/kubeshop-restore.sh.j2"
+        dest: /usr/local/bin/kubeshop-restore
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Schedule daily database backups
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubeshop-backup.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Back up KubeShop MongoDB to Cloud Storage
+          Requires=docker.service
+          After=docker.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/kubeshop-backup
+    - name: Schedule daily database backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubeshop-backup.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Daily KubeShop MongoDB backup
+
+          [Timer]
+          OnCalendar=*-*-* 02:15:00
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable daily database backup timer
+      ansible.builtin.systemd:
+        name: kubeshop-backup.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+
+- name: Configure public application server
+  hosts: application
+  become: true
+  vars:
+    project_dir: /opt/kubeshop
+    app_version: "{{ lookup('env', 'APP_VERSION') }}"
+    db_private_ip: "{{ lookup('env', 'DB_PRIVATE_IP') }}"
+    mongo_app_password: "{{ lookup('env', 'MONGO_APP_PASSWORD') }}"
+    update_os: "{{ lookup('env', 'UPDATE_OS') | bool }}"
+    extra_packages: "{{ lookup('env', 'EXTRA_PACKAGES').split(',') | map('trim') | reject('equalto', '') | list }}"
+  tasks:
+    - name: Validate deployment secret and required values
+      ansible.builtin.assert:
+        that:
+          - mongo_app_password | length >= 32
+          - db_private_ip | length > 0
+          - app_version is match('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
+        fail_msg: "Required deployment values are missing or invalid."
+      no_log: true
+
+    - name: Validate optional package names
+      ansible.builtin.assert:
+        that:
+          - item is match('^[a-zA-Z0-9.+-]+$')
+        fail_msg: "EXTRA_PACKAGES contains an invalid package name."
+      loop: "{{ extra_packages }}"
+
+    - name: Refresh apt metadata and upgrade OS when requested
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: dist
+      when: update_os
+
+    - name: Install Docker, sync tools, and required host packages
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+          - ca-certificates
+          - rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install user-selected host packages
+      ansible.builtin.apt:
+        name: "{{ extra_packages }}"
+        state: present
+      when: extra_packages | length > 0
+
+    - name: Enable and start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create application directory and private secrets directory
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ project_dir }}", mode: "0755" }
+        - { path: "{{ project_dir }}/.secrets", mode: "0700" }
+
+    - name: Synchronize application source and deployment manifests
+      ansible.posix.synchronize:
+        src: "{{ playbook_dir }}/../../"
+        dest: "{{ project_dir }}/"
+        delete: false
+        rsync_opts:
+          - "--checksum"
+          - "--exclude=.git"
+          - "--exclude=.secrets"
+          - "--exclude=.env"
+          - "--exclude=node_modules"
+          - "--exclude=dist"
+          - "--exclude=coverage"
+          - "--exclude=test-results"
+          - "--exclude=docs"
+          - "--exclude=tests"
+          - "--exclude=*.pdf"
+          - "--exclude=README.md"
+          - "--exclude=VALIDATION.md"
+      register: application_source
+
+    - name: Install MongoDB application credential
+      ansible.builtin.copy:
+        content: "{{ mongo_app_password }}\n"
+        dest: "{{ project_dir }}/.secrets/mongo-app-password"
+        owner: root
+        group: root
+        mode: "0644"
+      no_log: true
+
+    - name: Configure application environment
+      ansible.builtin.copy:
+        content: |
+          APP_VERSION={{ app_version }}
+          MONGO_HOST={{ db_private_ip }}
+          HTTP_PORT=8080
+        dest: "{{ project_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+      register: application_environment
+
+    - name: Check that the selected application images exist locally
+      ansible.builtin.command:
+        argv:
+          - docker
+          - image
+          - inspect
+          - "kube-shop/api:{{ app_version }}"
+          - "kube-shop/frontend:{{ app_version }}"
+      register: application_images
+      changed_when: false
+      failed_when: false
+
+    - name: Build application images only when source, settings, or images change
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - --project-directory
+          - "{{ project_dir }}"
+          - --file
+          - "{{ project_dir }}/deploy/compose.app.yaml"
+          - build
+      environment:
+        COMPOSE_PARALLEL_LIMIT: "1"
+      register: application_build
+      changed_when: true
+      when: application_source.changed or application_environment.changed or application_images.rc != 0
+
+    - name: Remove unreferenced Docker images after application builds
+      ansible.builtin.command:
+        argv: [docker, image, prune, --force]
+      changed_when: false
+      when: application_build is changed
+
+    - name: Remove unused Docker build cache after application builds
+      ansible.builtin.command:
+        argv: [docker, builder, prune, --force]
+      changed_when: false
+      when: application_build is changed
+
+    - name: Ensure KubeShop containers remain started without rebuilding
+      community.docker.docker_compose_v2:
+        project_src: "{{ project_dir }}"
+        files:
+          - deploy/compose.app.yaml
+        state: present
+        build: never
+        pull: never
+        wait: true
+        wait_timeout: 240
+
+    - name: Run application smoke test
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - --project-directory
+          - "{{ project_dir }}"
+          - --file
+          - "{{ project_dir }}/deploy/compose.app.yaml"
+          - exec
+          - -T
+          - api
+          - node
+          - /app/scripts/deploy-smoke.mjs
+      register: smoke_test
+      changed_when: false
+
+    - name: Show application smoke test result
+      ansible.builtin.debug:
+        var: smoke_test.stdout
+
+    - name: Create and test restoration of a fresh database backup
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/kubeshop-backup
+          - --verify
+      delegate_to: "{{ groups['database'][0] }}"
+      become: true
+      register: backup_test
+      changed_when: true
+
+    - name: Show database backup and restore verification
+      ansible.builtin.debug:
+        var: backup_test.stdout

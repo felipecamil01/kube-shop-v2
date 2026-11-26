@@ -1,0 +1,249 @@
+name: Deploy KubeShop to GCP
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "Plan only, apply infrastructure and deploy, or destroy"
+        required: true
+        type: choice
+        options:
+          - plan
+          - deploy
+          - destroy
+        default: plan
+      environment:
+        description: "Environment label"
+        required: true
+        type: string
+        default: demo
+      app_vm_name:
+        description: "Application VM name"
+        required: true
+        type: string
+        default: kubeshop-app
+      db_vm_name:
+        description: "Database VM name"
+        required: true
+        type: string
+        default: kubeshop-db
+      machine_type:
+        description: "Machine type for both VMs"
+        required: true
+        type: choice
+        options:
+          - e2-micro
+          - e2-small
+          - e2-medium
+        default: e2-micro
+      app_version:
+        description: "Docker image version tag"
+        required: true
+        type: string
+        default: "1.0.0"
+      update_os:
+        description: "Install OS security updates"
+        required: true
+        type: boolean
+        default: false
+      extra_packages:
+        description: "Optional comma-separated Ubuntu packages"
+        required: false
+        type: string
+        default: ""
+      destroy_confirmation:
+        description: "For destroy only, type DESTROY"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: kubeshop-gcp-deployment
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_region: ${{ vars.GCP_REGION || 'us-central1' }}
+      TF_VAR_zone: ${{ vars.GCP_ZONE || 'us-central1-a' }}
+      TF_VAR_environment: ${{ inputs.environment }}
+      TF_VAR_app_vm_name: ${{ inputs.app_vm_name }}
+      TF_VAR_db_vm_name: ${{ inputs.db_vm_name }}
+      TF_VAR_machine_type: ${{ inputs.machine_type }}
+      APP_VERSION: ${{ inputs.app_version }}
+      UPDATE_OS: ${{ inputs.update_os }}
+      EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+      TF_STATE_BUCKET: ${{ secrets.GCP_TF_STATE_BUCKET }}
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      GCP_DEPLOYER_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+      MONGO_ROOT_PASSWORD: ${{ secrets.MONGO_ROOT_PASSWORD }}
+      MONGO_APP_PASSWORD: ${{ secrets.MONGO_APP_PASSWORD }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and required repository configuration
+        shell: bash
+        env:
+          RUN_MODE: ${{ inputs.run_mode }}
+          DESTROY_CONFIRMATION: ${{ inputs.destroy_confirmation }}
+        run: |
+          set -euo pipefail
+          [[ "$APP_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::Invalid Docker image version."; exit 1; }
+          [[ "$TF_VAR_app_vm_name" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || { echo "::error::Invalid app VM name."; exit 1; }
+          [[ "$TF_VAR_db_vm_name" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || { echo "::error::Invalid database VM name."; exit 1; }
+          [[ "$TF_VAR_environment" =~ ^[a-z][a-z0-9-]{0,15}$ ]] || { echo "::error::Invalid environment label."; exit 1; }
+          IFS=',' read -ra packages <<< "$EXTRA_PACKAGES"
+          for package in "${packages[@]}"; do
+            package="${package//[[:space:]]/}"
+            [[ -z "$package" || "$package" =~ ^[A-Za-z0-9.+-]+$ ]] || { echo "::error::Invalid package name."; exit 1; }
+          done
+          [[ -n "$TF_VAR_project_id" ]] || { echo "::error::Set repository variable GCP_PROJECT_ID."; exit 1; }
+          [[ -n "$TF_STATE_BUCKET" ]] || { echo "::error::Set repository secret GCP_TF_STATE_BUCKET."; exit 1; }
+          [[ -n "$GCP_WIF_PROVIDER" && -n "$GCP_DEPLOYER_SERVICE_ACCOUNT" ]] || { echo "::error::Set GCP_WIF_PROVIDER and GCP_DEPLOYER_SERVICE_ACCOUNT repository variables."; exit 1; }
+          if [[ "$RUN_MODE" == "deploy" ]]; then
+            [[ ${#MONGO_ROOT_PASSWORD} -ge 32 && ${#MONGO_APP_PASSWORD} -ge 32 ]] || { echo "::error::Set both MongoDB secrets to at least 32 characters."; exit 1; }
+            [[ "$MONGO_ROOT_PASSWORD" != "$MONGO_APP_PASSWORD" ]] || { echo "::error::MongoDB root and app passwords must differ."; exit 1; }
+          fi
+          if [[ "$RUN_MODE" == "destroy" && "$DESTROY_CONFIRMATION" != "DESTROY" ]]; then
+            echo "::error::Type DESTROY in destroy_confirmation to proceed."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud using Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - name: Set up Python and Ansible
+        if: inputs.run_mode == 'deploy'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ansible collections
+        if: inputs.run_mode == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check ansible-core==2.18.6
+          ansible-galaxy collection install ansible.posix:2.0.0 community.general:10.5.0 community.docker:4.7.0
+
+      - name: Initialize Terraform with remote state
+        working-directory: infra/terraform
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=kubeshop/${TF_VAR_environment}"
+
+      - name: Validate Terraform configuration
+        working-directory: infra/terraform
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Plan infrastructure changes
+        working-directory: infra/terraform
+        env:
+          RUN_MODE: ${{ inputs.run_mode }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUN_MODE" == "destroy" ]]; then
+            terraform plan -destroy -input=false -out=tfplan
+          else
+            terraform plan -input=false -out=tfplan
+          fi
+
+      - name: Apply infrastructure changes
+        if: inputs.run_mode == 'deploy' || inputs.run_mode == 'destroy'
+        working-directory: infra/terraform
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Connect to instances through IAP and prepare OS Login
+        if: inputs.run_mode == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VM="$(terraform -chdir=infra/terraform output -raw app_vm_name)"
+          DB_VM="$(terraform -chdir=infra/terraform output -raw db_vm_name)"
+          ZONE="${TF_VAR_zone}"
+          gcloud compute ssh "$APP_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --quiet --command="true"
+          gcloud compute ssh "$DB_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --quiet --command="true"
+          OS_USER="$(gcloud compute os-login describe-profile --project="$TF_VAR_project_id" --format='value(posixAccounts[0].username)')"
+          [[ -n "$OS_USER" ]] || { echo "::error::Could not determine the OS Login user."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ssh"
+          chmod 700 "$RUNNER_TEMP/ssh"
+          cat > "$RUNNER_TEMP/ssh/config" <<EOF
+          Host $APP_VM $DB_VM
+            User $OS_USER
+            IdentityFile $HOME/.ssh/google_compute_engine
+            IdentitiesOnly yes
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+            ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin --project=$TF_VAR_project_id --zone=$ZONE
+          EOF
+          chmod 600 "$RUNNER_TEMP/ssh/config"
+          printf 'APP_VM=%s\nDB_VM=%s\nOS_USER=%s\n' "$APP_VM" "$DB_VM" "$OS_USER" >> "$GITHUB_ENV"
+
+      - name: Prepare Ansible inventory
+        if: inputs.run_mode == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/inventory.yml" <<EOF
+          all:
+            vars:
+              ansible_user: "$OS_USER"
+              ansible_ssh_common_args: "-F $RUNNER_TEMP/ssh/config"
+            children:
+              application:
+                hosts:
+                  "$APP_VM":
+              database:
+                hosts:
+                  "$DB_VM":
+          EOF
+          chmod 600 "$RUNNER_TEMP/inventory.yml"
+          terraform -chdir=infra/terraform output -raw db_private_ip > "$RUNNER_TEMP/db_private_ip"
+          terraform -chdir=infra/terraform output -raw backup_bucket > "$RUNNER_TEMP/backup_bucket"
+
+      - name: Configure instances and deploy KubeShop
+        if: inputs.run_mode == 'deploy'
+        shell: bash
+        env:
+          DB_PRIVATE_IP_FILE: ${{ runner.temp }}/db_private_ip
+          BACKUP_BUCKET_FILE: ${{ runner.temp }}/backup_bucket
+        run: |
+          set -euo pipefail
+          export DB_PRIVATE_IP="$(<"$DB_PRIVATE_IP_FILE")"
+          export BACKUP_BUCKET="$(<"$BACKUP_BUCKET_FILE")"
+          ansible-playbook -i "$RUNNER_TEMP/inventory.yml" infra/ansible/site.yml --diff
+
+      - name: Print deployed endpoint
+        if: inputs.run_mode == 'deploy'
+        run: |
+          echo "KubeShop: http://$(terraform -chdir=infra/terraform output -raw app_external_ip):8080"
