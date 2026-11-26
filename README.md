@@ -102,7 +102,13 @@ Esse comando remove os containers e as redes do projeto, preservando os volumes 
 
 Para iniciar novamente, execute o comando do passo 5.
 
+## Validação automática no GitHub
+
+O workflow **Validate KubeShop** roda automaticamente em cada push e pull request, além de poder ser iniciado manualmente em **Actions**. Ele instala as dependências, executa os testes da API e da interface e verifica o build do frontend. Essa validação não precisa de secrets, conta na nuvem ou configuração adicional no repositório.
+
 ## Deploy na Google Cloud
+
+O workflow de deploy é separado da validação: ele só roda quando iniciado manualmente e cria/atualiza recursos na GCP. Para usá-lo, é necessário preparar uma conta/projeto GCP e configurar as variáveis e secrets do GitHub conforme [docs/GCP-DEPLOYMENT.md](./docs/GCP-DEPLOYMENT.md). O modo padrão é `plan`, que não cria recursos; `deploy` pode gerar custos.
 
 O repositório também inclui uma infraestrutura Terraform e configuração Ansible para duas VMs na GCP, com MongoDB em rede privada, backups em Cloud Storage e deploy manual pelo GitHub Actions. A preparação do projeto, variáveis/secrets necessários, custos estimados, operações e teardown estão em [docs/GCP-DEPLOYMENT.md](./docs/GCP-DEPLOYMENT.md).
 
