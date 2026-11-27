@@ -298,6 +298,7 @@
               - "{{ project_dir }}/deploy/compose.database.yaml"
               - exec
               - -T
+              - --interactive=false
               - mongodb
               - mongosh
               - --host
