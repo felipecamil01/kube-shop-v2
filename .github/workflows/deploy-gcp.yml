@@ -378,11 +378,35 @@ jobs:
           gcloud compute os-login ssh-keys add \
             --key-file="$HOME/.ssh/google_compute_engine.pub" \
             --ttl=1h \
-            --project="$TF_VAR_project_id"
+            --project="$TF_VAR_project_id" >/dev/null
           OS_USER="$(gcloud compute os-login describe-profile --project="$TF_VAR_project_id" --format='value(posixAccounts[0].username)')"
           [[ -n "$OS_USER" ]] || { echo "::error::Could not determine the OS Login user."; exit 1; }
-          gcloud compute ssh "$APP_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --ssh-key-file="$HOME/.ssh/google_compute_engine" --quiet --command="true"
-          gcloud compute ssh "$DB_VM" --project="$TF_VAR_project_id" --zone="$ZONE" --tunnel-through-iap --ssh-key-file="$HOME/.ssh/google_compute_engine" --quiet --command="true"
+          wait_for_os_login_ssh() {
+            local vm="$1"
+            local log_file="$RUNNER_TEMP/ssh/${vm}-ssh.log"
+            local attempt
+            for attempt in {1..12}; do
+              echo "Waiting for OS Login SSH on ${vm} (attempt ${attempt}/12)..."
+              if gcloud compute ssh "$vm" \
+                --project="$TF_VAR_project_id" \
+                --zone="$ZONE" \
+                --tunnel-through-iap \
+                --ssh-key-file="$HOME/.ssh/google_compute_engine" \
+                --quiet \
+                --command="true" >"$log_file" 2>&1; then
+                echo "OS Login SSH is ready on ${vm}."
+                return 0
+              fi
+              if [[ "$attempt" -lt 12 ]]; then
+                sleep 15
+              fi
+            done
+            echo "::error::Could not connect to ${vm} through IAP with OS Login after 12 attempts."
+            cat "$log_file" >&2
+            return 1
+          }
+          wait_for_os_login_ssh "$APP_VM"
+          wait_for_os_login_ssh "$DB_VM"
           cat > "$RUNNER_TEMP/ssh/config" <<EOF
           Host $APP_VM $DB_VM
             User $OS_USER
