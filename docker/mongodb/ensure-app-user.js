@@ -1,5 +1,5 @@
 const fs = require('fs');
-const rootPassword = fs.readFileSync(process.env.MONGO_ROOT_PASSWORD_FILE, 'utf8').trim();
+const rootPassword = fs.readFileSync(process.env.MONGO_INITDB_ROOT_PASSWORD_FILE, 'utf8').trim();
 const appPassword = fs.readFileSync(process.env.MONGO_APP_PASSWORD_FILE, 'utf8').trim();
 const username = process.env.MONGO_APP_USERNAME;
 const adminDb = db.getSiblingDB('admin');
