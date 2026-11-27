@@ -270,7 +270,7 @@
 
     - name: Start MongoDB with persistent storage
       block:
-        - name: Start MongoDB container and wait for health
+        - name: Start MongoDB container
           community.docker.docker_compose_v2:
             project_src: "{{ project_dir }}"
             files:
@@ -278,6 +278,37 @@
             state: present
             pull: missing
             recreate: "{{ 'always' if (mongo_root_credential.changed or mongo_app_credential.changed) else 'auto' }}"
+            wait: false
+
+        - name: Create or update the MongoDB application user from the configured credentials
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - --project-directory
+              - "{{ project_dir }}"
+              - --file
+              - "{{ project_dir }}/deploy/compose.database.yaml"
+              - exec
+              - -T
+              - mongodb
+              - mongosh
+              - --quiet
+              - --file
+              - /opt/ensure-app-user.js
+          register: mongodb_app_user_setup
+          changed_when: false
+          no_log: true
+          retries: 18
+          delay: 10
+          until: mongodb_app_user_setup.rc == 0
+
+        - name: Wait for MongoDB application healthcheck
+          community.docker.docker_compose_v2:
+            project_src: "{{ project_dir }}"
+            files:
+              - deploy/compose.database.yaml
+            state: present
             wait: true
             wait_timeout: 180
       rescue:

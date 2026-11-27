@@ -23,6 +23,7 @@ services:
       - /var/lib/kubeshop/mongodb:/data/db
       - /var/lib/kubeshop/mongo-config:/data/configdb
       - ./docker/mongodb/init.js:/docker-entrypoint-initdb.d/10-app-user.js:ro
+      - ./docker/mongodb/ensure-app-user.js:/opt/ensure-app-user.js:ro
       - ./docker/mongodb/healthcheck.js:/opt/healthcheck.js:ro
     restart: unless-stopped
     security_opt: [no-new-privileges:true]
