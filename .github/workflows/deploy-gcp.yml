@@ -53,7 +53,7 @@ on:
         type: string
         default: ""
       destroy_confirmation:
-        description: "For destroy only, type DESTROY"
+        description: "Destroy VMs and MongoDB disk; keep backup and Terraform state buckets. Type DESTROY."
         required: false
         type: string
         default: ""
@@ -153,6 +153,7 @@ jobs:
           ansible-galaxy collection install ansible.posix:2.0.0 community.general:10.5.0 community.docker:4.7.0
 
       - name: Initialize Terraform with remote state
+        id: terraform_init
         working-directory: infra/terraform
         run: |
           set -euo pipefail
@@ -236,6 +237,28 @@ jobs:
           import_existing google_storage_bucket_iam_member.vm_backup_writer \
             "b/${BACKUP_BUCKET} roles/storage.objectUser serviceAccount:${VM_SERVICE_ACCOUNT}"
 
+      - name: Create and verify a final database backup before destroy
+        if: inputs.run_mode == 'destroy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ssh"
+          chmod 700 "$RUNNER_TEMP/ssh"
+          ssh-keygen -q -t rsa -b 3072 -N "" \
+            -C "$GCP_DEPLOYER_SERVICE_ACCOUNT" \
+            -f "$RUNNER_TEMP/ssh/google_compute_engine"
+          gcloud compute os-login ssh-keys add \
+            --key-file="$RUNNER_TEMP/ssh/google_compute_engine.pub" \
+            --ttl=1h \
+            --project="$TF_VAR_project_id"
+          gcloud compute ssh "$TF_VAR_db_vm_name" \
+            --project="$TF_VAR_project_id" \
+            --zone="$TF_VAR_zone" \
+            --tunnel-through-iap \
+            --ssh-key-file="$RUNNER_TEMP/ssh/google_compute_engine" \
+            --quiet \
+            --command="sudo /usr/local/bin/kubeshop-backup --verify"
+
       - name: Plan infrastructure changes
         working-directory: infra/terraform
         env:
@@ -243,7 +266,40 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUN_MODE" == "destroy" ]]; then
+            backup_bucket="kubeshop-${TF_VAR_project_id}-${TF_VAR_environment}-bk"
+            gcloud storage buckets describe "gs://${backup_bucket}" \
+              --project="$TF_VAR_project_id" \
+              --quiet >/dev/null
+            if terraform state list | grep -Fqx "google_storage_bucket.backups"; then
+              terraform state rm -lock-timeout=5m google_storage_bucket.backups
+            else
+              echo "Backup bucket is already excluded from Terraform state."
+            fi
             terraform plan -destroy -input=false -out=tfplan
+            if terraform show -json tfplan | jq -e '
+              [.resource_changes[]?
+                | select(
+                    .address == "google_storage_bucket.backups" and
+                    (.change.actions | index("delete") != null)
+                  )]
+              | length > 0
+            ' >/dev/null; then
+              echo "::error::Destroy plan unexpectedly deletes the retained backup bucket."
+              exit 1
+            fi
+            if ! terraform show -json tfplan | jq -e '
+              [.resource_changes[]?
+                | select(
+                    (.address == "google_compute_instance.app" or
+                     .address == "google_compute_instance.db" or
+                     .address == "google_compute_disk.db_data") and
+                    (.change.actions | index("delete") != null)
+                  )]
+              | length == 3
+            ' >/dev/null; then
+              echo "::error::Destroy plan does not include both VMs and the MongoDB data disk."
+              exit 1
+            fi
           else
             terraform plan -input=false -out=tfplan
           fi
@@ -252,6 +308,40 @@ jobs:
         if: inputs.run_mode == 'deploy' || inputs.run_mode == 'destroy'
         working-directory: infra/terraform
         run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Restore backup bucket to Terraform state
+        if: always() && inputs.run_mode == 'destroy' && steps.terraform_init.outcome == 'success'
+        working-directory: infra/terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          backup_bucket="kubeshop-${TF_VAR_project_id}-${TF_VAR_environment}-bk"
+          if terraform state list | grep -Fqx "google_storage_bucket.backups"; then
+            echo "Backup bucket remains tracked in Terraform state."
+          else
+            terraform import -input=false google_storage_bucket.backups "$backup_bucket"
+          fi
+
+      - name: Verify teardown retained backups and Terraform state
+        if: inputs.run_mode == 'destroy'
+        working-directory: infra/terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(terraform state list)"
+          grep -Fqx "google_storage_bucket.backups" <<< "$state" || {
+            echo "::error::Backup bucket is not tracked in Terraform state."
+            exit 1
+          }
+          if grep -Eq '^google_compute_(instance|disk|network|subnetwork|firewall|route)\.' <<< "$state"; then
+            echo "::error::Compute or network resources remain after destroy."
+            exit 1
+          fi
+          backup_bucket="kubeshop-${TF_VAR_project_id}-${TF_VAR_environment}-bk"
+          gcloud storage buckets describe "gs://${backup_bucket}" \
+            --project="$TF_VAR_project_id" \
+            --quiet >/dev/null
+          echo "Teardown verified. Backup bucket and remote Terraform state are retained."
 
       - name: Connect to instances through IAP and prepare OS Login
         if: inputs.run_mode == 'deploy'

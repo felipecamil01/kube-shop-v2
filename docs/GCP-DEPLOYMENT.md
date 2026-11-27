@@ -15,6 +15,33 @@ This deployment uses Terraform, Ansible, Docker Compose, GitHub Actions, and Goo
 
 The default region and zone are `us-central1` and `us-central1-a`, and both VMs default to `e2-micro` (2 shared vCPUs and 1 GiB RAM each). The app and database use 10 GB boot disks each; MongoDB also has a separate 10 GB persistent data disk. These defaults minimize resources, but two VMs and a public IPv4 address are not guaranteed to be free.
 
+```mermaid
+flowchart LR
+  Browser[Customer browser]
+  Actions[GitHub Actions<br/>infrastructure workflow]
+  IAP[IAP TCP forwarding<br/>temporary OS Login key]
+  AppVM[Application VM<br/>public IPv4 :8080 HTTP<br/>Nginx + React + API]
+  DBVM[Private database VM<br/>MongoDB :27017<br/>no public IP]
+  DataDisk[(Persistent MongoDB disk)]
+  Backups[(Private GCS backup bucket<br/>30-day lifecycle)]
+  State[(Separate versioned GCS<br/>Terraform state bucket)]
+  AppPipeline[Existing customer application CI/CD<br/>integration pending]
+
+  Browser -->|HTTP :8080| AppVM
+  Actions -->|Terraform plan/apply| AppVM
+  Actions -->|Terraform plan/apply| DBVM
+  Actions -->|Ansible over IAP| IAP
+  IAP --> AppVM
+  IAP --> DBVM
+  AppVM -->|private VPC TCP :27017| DBVM
+  DBVM --> DataDisk
+  DBVM -->|scheduled and verified backups| Backups
+  Actions --> State
+  AppPipeline -.->|destination and credentials to be agreed| AppVM
+```
+
+The current user endpoint is the application VM's generated external IPv4 on port `8080`, using plain HTTP. No custom DNS name or TLS certificate is configured. This is documented as a classroom/demo limitation for fictitious orders, not a production security recommendation; production use should add a domain and HTTPS termination and account for their cost and operations. The existing customer application CI/CD is not yet connected: the current infrastructure workflow builds the checked-out application on the application VM.
+
 ## One-time setup
 
 ### 1. Prepare GCP
@@ -137,14 +164,29 @@ The backup bucket name is available from the `backup_bucket` Terraform output an
 
 ## Teardown and data safety
 
-Stopping the VMs reduces compute usage but retains disk, bucket, and other billable resources. An ephemeral public IP can change after restarting the app VM:
+The recommended classroom teardown removes the application and database VMs, their boot disks, the MongoDB data disk, and the private network, while preserving the database backup bucket and Terraform state. This keeps a recovery path without paying for running VMs, disks, or an in-use public IP.
+
+The `destroy` workflow first creates a fresh backup and verifies that it can restore at least one order into a temporary database. It removes only the backup bucket resource from Terraform state, then plans and applies destruction of the remaining Terraform-managed environment. A cleanup step re-imports the backup bucket even if planning or destruction fails after the state removal; check that step's result before attempting another deployment. Afterward it verifies the still-existing backup bucket and its state entry. The bucket objects and separate Terraform state bucket are preserved. APIs enabled by the project remain enabled (`disable_on_destroy = false`), but VM-specific resources, including the VM service account and its bucket IAM binding, are removed.
+
+To run this recommended teardown:
+
+1. Open **Actions → Deploy KubeShop to GCP → Run workflow**.
+2. Select `run_mode=destroy`.
+3. Keep the same `environment` used for deployment (normally `demo`). The workflow uses that value to select the remote Terraform state.
+4. Keep the deployed app/database VM names, region, and zone. The destroy plan is based on the saved state, but matching the original inputs avoids confusion.
+5. Type exactly `DESTROY` in the confirmation field and start the workflow.
+6. Confirm the final-backup step reports both an uploaded archive and a passed restore verification. Then confirm the destroy plan/apply, backup-bucket re-import, and final retained-bucket verification succeed.
+
+The MongoDB data disk is deleted, so the live database is gone after teardown. The backup bucket keeps the final archive and earlier daily backups for up to 30 days under its lifecycle rule. Download any archive that must be kept longer. The retained bucket incurs Cloud Storage charges based on stored data and operations; the separate Terraform state bucket also remains. GitHub's deployer service account and Workload Identity Federation configuration are created by the separate bootstrap process and are not managed by this Terraform teardown; they remain available and carry no direct resource charge.
+
+To redeploy later, use the same `environment` and select `deploy`; Terraform will recreate the VMs and network while the retained backup bucket remains tracked in state. To permanently discard backup data, first download anything required, then delete the objects and backup bucket separately in Cloud Console. This is a separate, irreversible data-deletion decision and is intentionally not part of the default `destroy` workflow.
+
+Stopping the VMs reduces compute usage but retains disks, buckets, and other billable resources. An ephemeral public IP can change after restarting the app VM:
 
 ```powershell
 gcloud compute instances stop kubeshop-app kubeshop-db --zone=us-central1-a
 gcloud compute instances start kubeshop-app kubeshop-db --zone=us-central1-a
 ```
-
-To remove the environment, run the workflow with `run_mode=destroy` and type `DESTROY` in the confirmation field. Terraform's destroy plan deletes the VMs, MongoDB data disk, and backup bucket. The backup bucket is configured with `force_destroy=false`, so first copy or delete its backup objects if it is non-empty; otherwise GCP will reject bucket deletion. The separate Terraform state bucket is deliberately retained. Confirm you have any required database exports before destroying; no Terraform destroy can be undone.
 
 ## Cost estimate and limits
 
@@ -183,6 +225,18 @@ Pricing sources (check again immediately before deployment):
 | Automated backup and tested restoration | Daily systemd timer, private GCS bucket, deployment restore verification |
 | Operational checks | API readiness endpoint, Compose health checks, logs and smoke test |
 | GitHub Free cost control | Manual-only runner, no artifact/cache use, timeout, spending-limit instructions |
-| Final academic submission | Add team names and evidence after the first real cloud deployment; do not claim remote results before they are captured |
+| Latest cloud deployment | GitHub Actions run 12 succeeded; application smoke test passed and backup restore recovered one order. This does not by itself prove clean-slate provisioning, a cloud infrastructure update, or idempotent re-execution. |
+| Final academic submission | Still requires team names, demand analysis, architecture/cost, repository link, and captured evidence in one PDF |
 
-The project files can be validated locally, but the first cloud run, GCP billing/IAM setup, GitHub secret configuration, and screenshots/log evidence must be completed from an authorized account. The school submission still needs the team member names and the real execution evidence inserted into its required single PDF. See `README.md` for local application tests.
+Remaining acceptance evidence and handoff work:
+
+- Capture ACE-01 evidence that Terraform and Ansible provision/configure a clean environment. Run 12 proves a successful deployment, but the infrastructure already existed after earlier attempts; do not describe it as a clean-slate creation unless an earlier successful run log proves that.
+- Capture ACE-02/03 evidence from GCP: instance inventory showing both VMs and the DB's lack of an external IP; show the MongoDB firewall source restriction and the application readiness/smoke result proving private connectivity.
+- Capture ACE-04 in a browser: open the public URL, load the catalog, create a fictitious order, reload the page, and show that the order remains in history. Run 12's automated smoke test is useful evidence but does not replace the browser/reload capture.
+- Connect the client's existing application CI/CD to the deployment target. This repository's `Validate KubeShop` workflow tests and builds the code but does not publish or deploy an application release from that existing pipeline.
+- Demonstrate a Terraform infrastructure change in GCP and verify that an existing order survives the VM update/restart; the persistent data disk and local Compose persistence are implemented, but this specific cloud acceptance scenario still needs evidence.
+- Re-run with unchanged inputs and capture a no-change Terraform plan and Ansible's idempotent result. The application deployment intentionally creates a fresh backup on every run, so identify that expected side effect separately from configuration changes.
+- Add pipeline-operated maintenance/log/health and restore routines, or obtain written acceptance that the documented IAP/SSH operations satisfy that part of the scope. The current workflow modes are `plan`, `recover_state`, `deploy`, and `destroy`; routine restart, log inspection, and restore are currently documented as host commands.
+- Assemble and submit the required single PDF with team member names, demand-to-architecture mapping, decisions and limitations, cost estimate with current source/date, repository URL, and redacted evidence from the successful cloud and CI runs.
+
+The GCP billing/IAM setup, repository variables/secrets, and real cloud deployment have been completed for the current environment. See `README.md` for local application tests.
