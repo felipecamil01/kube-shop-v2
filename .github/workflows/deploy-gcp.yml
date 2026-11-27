@@ -53,10 +53,15 @@ on:
         type: string
         default: ""
       destroy_confirmation:
-        description: "Destroy VMs and MongoDB disk; keep backup and Terraform state buckets. Type DESTROY."
+        description: "Type DESTROY, or DESTROY-WITHOUT-BACKUP when skipping the final backup."
         required: false
         type: string
         default: ""
+      skip_final_backup:
+        description: "For destroy only: skip the final MongoDB backup and permanently delete its data disk."
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: kubeshop-gcp-deployment
@@ -99,6 +104,7 @@ jobs:
         env:
           RUN_MODE: ${{ inputs.run_mode }}
           DESTROY_CONFIRMATION: ${{ inputs.destroy_confirmation }}
+          SKIP_FINAL_BACKUP: ${{ inputs.skip_final_backup }}
         run: |
           set -euo pipefail
           [[ "$APP_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::Invalid Docker image version."; exit 1; }
@@ -117,9 +123,22 @@ jobs:
             [[ ${#MONGO_ROOT_PASSWORD} -ge 32 && ${#MONGO_APP_PASSWORD} -ge 32 ]] || { echo "::error::Set both MongoDB secrets to at least 32 characters."; exit 1; }
             [[ "$MONGO_ROOT_PASSWORD" != "$MONGO_APP_PASSWORD" ]] || { echo "::error::MongoDB root and app passwords must differ."; exit 1; }
           fi
-          if [[ "$RUN_MODE" == "destroy" && "$DESTROY_CONFIRMATION" != "DESTROY" ]]; then
-            echo "::error::Type DESTROY in destroy_confirmation to proceed."
+          if [[ "$SKIP_FINAL_BACKUP" == "true" && "$RUN_MODE" != "destroy" ]]; then
+            echo "::error::skip_final_backup can only be used with run_mode=destroy."
             exit 1
+          fi
+          if [[ "$RUN_MODE" == "destroy" ]]; then
+            if [[ "$SKIP_FINAL_BACKUP" == "true" ]]; then
+              [[ "$DESTROY_CONFIRMATION" == "DESTROY-WITHOUT-BACKUP" ]] || {
+                echo "::error::Type DESTROY-WITHOUT-BACKUP to confirm deleting the MongoDB data disk without a final backup."
+                exit 1
+              }
+            else
+              [[ "$DESTROY_CONFIRMATION" == "DESTROY" ]] || {
+                echo "::error::Type DESTROY in destroy_confirmation to proceed."
+                exit 1
+              }
+            fi
           fi
 
       - name: Authenticate to Google Cloud using Workload Identity Federation
@@ -238,7 +257,7 @@ jobs:
             "b/${BACKUP_BUCKET} roles/storage.objectUser serviceAccount:${VM_SERVICE_ACCOUNT}"
 
       - name: Create and verify a final database backup before destroy
-        if: inputs.run_mode == 'destroy'
+        if: inputs.run_mode == 'destroy' && inputs.skip_final_backup == false
         shell: bash
         run: |
           set -euo pipefail
