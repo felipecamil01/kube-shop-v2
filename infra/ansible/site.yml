@@ -262,11 +262,14 @@
 
     - name: Configure MongoDB private bind address
       ansible.builtin.copy:
-        content: "MONGO_BIND_ADDRESS={{ db_private_ip }}\n"
+        content: |
+          MONGO_BIND_ADDRESS={{ db_private_ip }}
+          MONGO_INITDB_ROOT_PASSWORD={{ mongo_root_password }}
         dest: "{{ project_dir }}/.env"
         owner: root
         group: root
         mode: "0600"
+      no_log: true
 
     - name: Start MongoDB with persistent storage
       block:

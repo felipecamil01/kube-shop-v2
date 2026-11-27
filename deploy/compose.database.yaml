@@ -12,7 +12,7 @@ services:
     command: [--bind_ip_all, --wiredTigerCacheSizeGB, "0.25"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_root_password
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD}"
       MONGO_INITDB_DATABASE: kubeshop
       MONGO_APP_USERNAME: kubeshop
       MONGO_APP_PASSWORD_FILE: /run/secrets/mongo_app_password
