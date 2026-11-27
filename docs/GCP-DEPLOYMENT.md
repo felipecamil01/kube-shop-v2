@@ -42,7 +42,7 @@ flowchart LR
 
 The current user endpoint is the application VM's generated external IPv4 on port `8080`, using plain HTTP. No custom DNS name or TLS certificate is configured. This is documented as a classroom/demo limitation for fictitious orders, not a production security recommendation; production use should add a domain and HTTPS termination and account for their cost and operations. The existing customer application CI/CD is not yet connected: the current infrastructure workflow builds the checked-out application on the application VM.
 
-MongoDB's init script creates the application account only when the data directory is first initialized. On later deployments, Ansible explicitly creates or updates that account using the configured credentials before waiting for the database health check; this supports an already-persisted data disk without deleting its contents.
+MongoDB's init script creates the application account only when the data directory is first initialized. On later deployments, Ansible explicitly creates or updates that account using the mounted secret files before waiting for the database health check; it reads the files directly because the MongoDB image consumes its `_FILE` startup variables. This supports an already-persisted data disk without deleting its contents.
 
 ## One-time setup
 

@@ -298,7 +298,6 @@
               - /opt/ensure-app-user.js
           register: mongodb_app_user_setup
           changed_when: false
-          no_log: true
           retries: 18
           delay: 10
           until: mongodb_app_user_setup.rc == 0
