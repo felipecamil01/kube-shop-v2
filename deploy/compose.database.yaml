@@ -22,8 +22,8 @@ services:
     volumes:
       - /var/lib/kubeshop/mongodb:/data/db
       - /var/lib/kubeshop/mongo-config:/data/configdb
-      - docker/mongodb/init.js:/docker-entrypoint-initdb.d/10-app-user.js:ro
-      - docker/mongodb/healthcheck.js:/opt/healthcheck.js:ro
+      - ./docker/mongodb/init.js:/docker-entrypoint-initdb.d/10-app-user.js:ro
+      - ./docker/mongodb/healthcheck.js:/opt/healthcheck.js:ro
     restart: unless-stopped
     security_opt: [no-new-privileges:true]
     stop_grace_period: 30s
@@ -37,6 +37,6 @@ services:
 
 secrets:
   mongo_app_password:
-    file: .secrets/mongo-app-password
+    file: ./.secrets/mongo-app-password
   mongo_root_password:
-    file: .secrets/mongo-root-password
+    file: ./.secrets/mongo-root-password

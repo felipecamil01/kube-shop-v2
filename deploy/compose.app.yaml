@@ -71,4 +71,4 @@ networks:
 
 secrets:
   mongo_app_password:
-    file: .secrets/mongo-app-password
+    file: ./.secrets/mongo-app-password
