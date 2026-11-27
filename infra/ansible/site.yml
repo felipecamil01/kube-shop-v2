@@ -221,6 +221,7 @@
         src: "{{ playbook_dir }}/../../"
         dest: "{{ project_dir }}/"
         delete: false
+        use_ssh_args: true
         rsync_opts:
           - "--checksum"
           - "--exclude=.git"
@@ -384,6 +385,7 @@
         src: "{{ playbook_dir }}/../../"
         dest: "{{ project_dir }}/"
         delete: false
+        use_ssh_args: true
         rsync_opts:
           - "--checksum"
           - "--exclude=.git"
