@@ -385,9 +385,9 @@ jobs:
             local vm="$1"
             local log_file="$RUNNER_TEMP/ssh/${vm}-ssh.log"
             local attempt
-            for attempt in {1..12}; do
-              echo "Waiting for OS Login SSH on ${vm} (attempt ${attempt}/12)..."
-              if gcloud compute ssh "$vm" \
+            for attempt in {1..4}; do
+              echo "Waiting for OS Login SSH on ${vm} (attempt ${attempt}/4; 35s limit)..."
+              if timeout --signal=TERM --kill-after=5s 35s gcloud compute ssh "$vm" \
                 --project="$TF_VAR_project_id" \
                 --zone="$ZONE" \
                 --tunnel-through-iap \
@@ -397,11 +397,11 @@ jobs:
                 echo "OS Login SSH is ready on ${vm}."
                 return 0
               fi
-              if [[ "$attempt" -lt 12 ]]; then
-                sleep 15
+              if [[ "$attempt" -lt 4 ]]; then
+                sleep 10
               fi
             done
-            echo "::error::Could not connect to ${vm} through IAP with OS Login after 12 attempts."
+            echo "::error::Could not connect to ${vm} through IAP with OS Login after 4 attempts."
             cat "$log_file" >&2
             return 1
           }
