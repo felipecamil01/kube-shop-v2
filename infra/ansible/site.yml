@@ -168,6 +168,21 @@
         - { path: /var/lib/kubeshop/mongodb, mode: "0755" }
         - { path: /var/lib/kubeshop/mongo-config, mode: "0755" }
 
+    - name: Find previously synchronized GitHub Actions credentials
+      ansible.builtin.find:
+        paths: "{{ project_dir }}"
+        patterns: "gha-creds-*.json"
+        file_type: file
+        recurse: false
+      register: synchronized_github_credentials
+
+    - name: Remove previously synchronized GitHub Actions credentials
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ synchronized_github_credentials.files }}"
+      no_log: true
+
     - name: Create a filesystem on the dedicated MongoDB data disk if needed
       community.general.filesystem:
         dev: /dev/disk/by-id/google-mongodb-data
@@ -225,8 +240,14 @@
         rsync_opts:
           - "--checksum"
           - "--exclude=.git"
+          - "--exclude=gha-creds-*.json"
           - "--exclude=.secrets"
           - "--exclude=.env"
+          - "--exclude=.terraform"
+          - "--exclude=tfplan"
+          - "--exclude=*.tfstate"
+          - "--exclude=*.tfstate.*"
+          - "--exclude=*.tfplan"
           - "--exclude=node_modules"
           - "--exclude=dist"
           - "--exclude=coverage"
@@ -380,6 +401,21 @@
         - { path: "{{ project_dir }}", mode: "0755" }
         - { path: "{{ project_dir }}/.secrets", mode: "0700" }
 
+    - name: Find previously synchronized GitHub Actions credentials
+      ansible.builtin.find:
+        paths: "{{ project_dir }}"
+        patterns: "gha-creds-*.json"
+        file_type: file
+        recurse: false
+      register: synchronized_github_credentials
+
+    - name: Remove previously synchronized GitHub Actions credentials
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ synchronized_github_credentials.files }}"
+      no_log: true
+
     - name: Synchronize application source and deployment manifests
       ansible.posix.synchronize:
         src: "{{ playbook_dir }}/../../"
@@ -389,8 +425,14 @@
         rsync_opts:
           - "--checksum"
           - "--exclude=.git"
+          - "--exclude=gha-creds-*.json"
           - "--exclude=.secrets"
           - "--exclude=.env"
+          - "--exclude=.terraform"
+          - "--exclude=tfplan"
+          - "--exclude=*.tfstate"
+          - "--exclude=*.tfstate.*"
+          - "--exclude=*.tfplan"
           - "--exclude=node_modules"
           - "--exclude=dist"
           - "--exclude=coverage"

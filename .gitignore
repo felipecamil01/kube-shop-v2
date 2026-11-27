@@ -13,4 +13,6 @@ playwright-report/
 *.tfstate
 *.tfstate.*
 *.tfplan
+tfplan
+gha-creds-*.json
 crash.log

@@ -6,6 +6,12 @@
 .env.*
 .secrets
 .state
+**/.terraform
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+gha-creds-*.json
 test-results
 playwright-report
 *.log
