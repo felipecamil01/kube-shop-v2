@@ -308,8 +308,6 @@
         owner: root
         group: root
         mode: "0750"
-      vars:
-        backup_bucket_name: "{{ backup_bucket }}"
 
     - name: Install automated database restore script
       ansible.builtin.template:

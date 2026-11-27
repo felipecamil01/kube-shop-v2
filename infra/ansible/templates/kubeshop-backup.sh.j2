@@ -3,8 +3,9 @@ set -Eeuo pipefail
 
 project_dir=/opt/kubeshop
 backup_dir=/var/backups/kubeshop
-bucket={{ backup_bucket_name }}
+bucket={{ backup_bucket }}
 root_password="$(<"$project_dir/.secrets/mongo-root-password")"
+compose=(docker compose --project-directory "$project_dir" --file "$project_dir/deploy/compose.database.yaml")
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 archive="$backup_dir/kubeshop-$timestamp.archive.gz"
 temporary="$archive.tmp"
@@ -15,7 +16,7 @@ mkdir -p "$backup_dir"
 chmod 0700 "$backup_dir"
 trap 'rm -f "$temporary" "$verify_archive"' EXIT
 
-docker exec mongodb mongodump \
+"${compose[@]}" exec -T mongodb mongodump \
   --host 127.0.0.1 \
   --port 27017 \
   --username admin \
@@ -34,7 +35,7 @@ if [[ "${1:-}" == "--verify" ]]; then
   chmod 0600 "$verify_archive"
   gcloud storage cp "$object_uri" "$verify_archive"
 
-  gzip -dc "$verify_archive" | docker exec -i mongodb mongorestore \
+  gzip -dc "$verify_archive" | "${compose[@]}" exec -T -i mongodb mongorestore \
     --username admin \
     --password "$root_password" \
     --authenticationDatabase admin \
@@ -43,7 +44,7 @@ if [[ "${1:-}" == "--verify" ]]; then
     --nsTo='kubeshop_restore_test.*' \
     --drop
 
-  count="$(docker exec mongodb mongosh --quiet \
+  count="$("${compose[@]}" exec -T mongodb mongosh --quiet \
     --username admin \
     --password "$root_password" \
     --authenticationDatabase admin \
@@ -54,7 +55,7 @@ if [[ "${1:-}" == "--verify" ]]; then
     exit 1
   fi
 
-  docker exec mongodb mongosh --quiet \
+  "${compose[@]}" exec -T mongodb mongosh --quiet \
     --username admin \
     --password "$root_password" \
     --authenticationDatabase admin \

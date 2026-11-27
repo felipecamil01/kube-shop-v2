@@ -2,19 +2,20 @@
 set -Eeuo pipefail
 
 source_uri="${1:-}"
-expected_prefix="gs://{{ backup_bucket_name }}/daily/"
+expected_prefix="gs://{{ backup_bucket }}/daily/"
 if [[ "$source_uri" != "$expected_prefix"* ]]; then
-  echo "Usage: kubeshop-restore gs://{{ backup_bucket_name }}/daily/<backup-file>" >&2
+  echo "Usage: kubeshop-restore gs://{{ backup_bucket }}/daily/<backup-file>" >&2
   exit 2
 fi
 
 project_dir=/opt/kubeshop
 root_password="$(<"$project_dir/.secrets/mongo-root-password")"
+compose=(docker compose --project-directory "$project_dir" --file "$project_dir/deploy/compose.database.yaml")
 temporary="$(mktemp /var/backups/kubeshop/restore.XXXXXX.archive.gz)"
 trap 'rm -f "$temporary"' EXIT
 
 gcloud storage cp "$source_uri" "$temporary"
-gzip -dc "$temporary" | docker exec -i mongodb mongorestore \
+gzip -dc "$temporary" | "${compose[@]}" exec -T -i mongodb mongorestore \
   --username admin \
   --password "$root_password" \
   --authenticationDatabase admin \
