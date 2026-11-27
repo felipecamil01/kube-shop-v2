@@ -267,14 +267,36 @@
         mode: "0600"
 
     - name: Start MongoDB with persistent storage
-      community.docker.docker_compose_v2:
-        project_src: "{{ project_dir }}"
-        files:
-          - deploy/compose.database.yaml
-        state: present
-        pull: missing
-        wait: true
-        wait_timeout: 180
+      block:
+        - name: Start MongoDB container and wait for health
+          community.docker.docker_compose_v2:
+            project_src: "{{ project_dir }}"
+            files:
+              - deploy/compose.database.yaml
+            state: present
+            pull: missing
+            wait: true
+            wait_timeout: 180
+      rescue:
+        - name: Collect MongoDB container logs after startup failure
+          ansible.builtin.command:
+            argv:
+              - docker
+              - logs
+              - --tail
+              - "100"
+              - kube-shop-database-mongodb-1
+          register: mongodb_startup_logs
+          changed_when: false
+          failed_when: false
+
+        - name: Display MongoDB startup logs
+          ansible.builtin.debug:
+            msg: "{{ mongodb_startup_logs.stdout_lines + mongodb_startup_logs.stderr_lines }}"
+
+        - name: Report MongoDB startup failure
+          ansible.builtin.fail:
+            msg: "MongoDB failed to start. Container logs are shown above."
 
     - name: Install automated database backup script
       ansible.builtin.template:
