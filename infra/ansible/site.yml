@@ -286,6 +286,10 @@
         - name: Create or update the MongoDB application user from the configured credentials
           ansible.builtin.command:
             argv:
+              - timeout
+              - --signal=TERM
+              - --kill-after=5s
+              - 45s
               - docker
               - compose
               - --project-directory
@@ -296,13 +300,15 @@
               - -T
               - mongodb
               - mongosh
+              - --host
+              - 127.0.0.1
               - --quiet
               - --file
               - /opt/ensure-app-user.js
           register: mongodb_app_user_setup
           changed_when: false
-          retries: 18
-          delay: 10
+          retries: 4
+          delay: 5
           until: mongodb_app_user_setup.rc == 0
 
         - name: Wait for MongoDB application healthcheck
