@@ -23,6 +23,11 @@ output "backup_bucket" {
   value       = google_storage_bucket.backups.name
 }
 
+output "app_image_repository" {
+  description = "Artifact Registry repository used for published KubeShop application images."
+  value       = "${var.region}-docker.pkg.dev/${var.project_id}/kubeshop"
+}
+
 output "db_data_disk_name" {
   description = "Separate persistent disk containing MongoDB data."
   value       = google_compute_disk.db_data.name

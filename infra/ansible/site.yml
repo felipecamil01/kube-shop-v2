@@ -401,6 +401,8 @@
   become: true
   vars:
     project_dir: /opt/kubeshop
+    app_image_repository: "{{ lookup('env', 'APP_IMAGE_REPOSITORY') }}"
+    artifact_registry_hostname: "{{ app_image_repository.split('/')[0] if app_image_repository | length > 0 else '' }}"
     app_version: "{{ lookup('env', 'APP_VERSION') }}"
     db_private_ip: "{{ lookup('env', 'DB_PRIVATE_IP') }}"
     mongo_app_password: "{{ lookup('env', 'MONGO_APP_PASSWORD') }}"
@@ -412,6 +414,7 @@
         that:
           - mongo_app_password | length >= 32
           - db_private_ip | length > 0
+          - app_image_repository | length == 0 or app_image_repository is match('^[a-z0-9-]+-docker[.]pkg[.]dev/[a-z][a-z0-9-]{5,29}/kubeshop$')
           - app_version is match('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
         fail_msg: "Required deployment values are missing or invalid."
       no_log: true
@@ -440,6 +443,27 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
+
+    - name: Configure Google Cloud CLI package source key for Artifact Registry
+      ansible.builtin.get_url:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        dest: /usr/share/keyrings/cloud.google.asc
+        mode: "0644"
+      when: app_image_repository | length > 0
+
+    - name: Configure Google Cloud CLI package source for Artifact Registry
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main"
+        filename: google-cloud-sdk
+        state: present
+      when: app_image_repository | length > 0
+
+    - name: Install Google Cloud CLI for Artifact Registry image pulls
+      ansible.builtin.apt:
+        name: google-cloud-cli
+        state: present
+        update_cache: true
+      when: app_image_repository | length > 0
 
     - name: Install user-selected host packages
       ansible.builtin.apt:
@@ -521,6 +545,7 @@
       ansible.builtin.copy:
         content: |
           APP_VERSION={{ app_version }}
+          APP_IMAGE_REPOSITORY={{ app_image_repository }}
           MONGO_HOST={{ db_private_ip }}
           HTTP_PORT=8080
         dest: "{{ project_dir }}/.env"
@@ -529,14 +554,38 @@
         mode: "0600"
       register: application_environment
 
+    - name: Configure Docker credential helper for Artifact Registry
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - auth
+          - configure-docker
+          - "{{ artifact_registry_hostname }}"
+          - --quiet
+      changed_when: false
+      when: app_image_repository | length > 0
+
+    - name: Pull published KubeShop application images
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - --project-directory
+          - "{{ project_dir }}"
+          - --file
+          - "{{ project_dir }}/deploy/compose.app.yaml"
+          - pull
+      changed_when: false
+      when: app_image_repository | length > 0
+
     - name: Check that the selected application images exist locally
       ansible.builtin.command:
         argv:
           - docker
           - image
           - inspect
-          - "kube-shop/api:{{ app_version }}"
-          - "kube-shop/frontend:{{ app_version }}"
+          - "{{ app_image_repository | default('kube-shop', true) }}/api:{{ app_version }}"
+          - "{{ app_image_repository | default('kube-shop', true) }}/frontend:{{ app_version }}"
       register: application_images
       changed_when: false
       failed_when: false
@@ -555,7 +604,9 @@
         COMPOSE_PARALLEL_LIMIT: "1"
       register: application_build
       changed_when: true
-      when: application_source.changed or application_environment.changed or application_images.rc != 0
+      when:
+        - app_image_repository | length == 0
+        - application_source.changed or application_environment.changed or application_images.rc != 0
 
     - name: Remove unreferenced Docker images after application builds
       ansible.builtin.command:

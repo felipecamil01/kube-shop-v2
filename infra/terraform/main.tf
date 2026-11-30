@@ -12,6 +12,7 @@ locals {
     "iap.googleapis.com",
     "oslogin.googleapis.com",
     "cloudresourcemanager.googleapis.com",
+    "artifactregistry.googleapis.com",
     "serviceusage.googleapis.com",
     "sts.googleapis.com",
     "storage.googleapis.com",
@@ -157,6 +158,16 @@ resource "google_storage_bucket_iam_member" "vm_backup_writer" {
   bucket = google_storage_bucket.backups.name
   role   = "roles/storage.objectUser"
   member = "serviceAccount:${google_service_account.vm.email}"
+}
+
+resource "google_artifact_registry_repository_iam_member" "vm_image_reader" {
+  project    = var.project_id
+  location   = var.region
+  repository = "kubeshop"
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.vm.email}"
+
+  depends_on = [google_project_service.required]
 }
 
 resource "google_compute_instance" "app" {

@@ -34,7 +34,17 @@ if ($stateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
 }
 
 Invoke-Gcloud @('config', 'set', 'project', $project, '--quiet')
-Invoke-Gcloud @('services', 'enable', 'cloudresourcemanager.googleapis.com', 'compute.googleapis.com', 'iam.googleapis.com', 'iamcredentials.googleapis.com', 'iap.googleapis.com', 'oslogin.googleapis.com', 'serviceusage.googleapis.com', 'sts.googleapis.com', 'storage.googleapis.com', '--project', $project)
+Invoke-Gcloud @('services', 'enable', 'artifactregistry.googleapis.com', 'cloudresourcemanager.googleapis.com', 'compute.googleapis.com', 'iam.googleapis.com', 'iamcredentials.googleapis.com', 'iap.googleapis.com', 'oslogin.googleapis.com', 'serviceusage.googleapis.com', 'sts.googleapis.com', 'storage.googleapis.com', '--project', $project)
+
+if (-not (Test-GcloudResource @('artifacts', 'repositories', 'describe', 'kubeshop', '--project', $project, '--location', $region))) {
+    Invoke-Gcloud @('artifacts', 'repositories', 'create', 'kubeshop', '--project', $project, '--location', $region, '--repository-format', 'docker', '--description', 'KubeShop application release images')
+}
+else {
+    $repositoryFormat = (& gcloud artifacts repositories describe kubeshop --project $project --location $region --format='value(format)')
+    if ($LASTEXITCODE -ne 0 -or $repositoryFormat -ne 'DOCKER') {
+        throw 'Artifact Registry repository kubeshop exists but is not a Docker repository.'
+    }
+}
 
 $bucketUri = "gs://$stateBucket"
 if (-not (Test-GcloudResource @('storage', 'buckets', 'describe', $bucketUri, '--project', $project))) {
@@ -77,6 +87,7 @@ if (-not (Test-GcloudResource @('iam', 'workload-identity-pools', 'providers', '
 
 $principal = "principalSet://iam.googleapis.com/$poolPath/attribute.repository/$repository"
 Invoke-Gcloud @('iam', 'service-accounts', 'add-iam-policy-binding', $serviceAccount, '--project', $project, '--role', 'roles/iam.workloadIdentityUser', '--member', $principal, '--quiet')
+Invoke-Gcloud @('artifacts', 'repositories', 'add-iam-policy-binding', 'kubeshop', '--project', $project, '--location', $region, '--member', "serviceAccount:$serviceAccount", '--role', 'roles/artifactregistry.admin', '--quiet')
 
 Write-Host ''
 Write-Host 'Bootstrap complete. Configure these GitHub repository variables:'
@@ -85,6 +96,7 @@ Write-Host "GCP_REGION=$region"
 Write-Host "GCP_ZONE=$zone"
 Write-Host "GCP_WIF_PROVIDER=projects/$projectNumber/locations/global/workloadIdentityPools/$pool/providers/$provider"
 Write-Host "GCP_DEPLOYER_SERVICE_ACCOUNT=$serviceAccount"
+Write-Host "GCP_ARTIFACT_REGISTRY_REPOSITORY=$region-docker.pkg.dev/$project/kubeshop"
 Write-Host ''
 Write-Host 'Configure these GitHub repository secrets:'
 Write-Host "GCP_TF_STATE_BUCKET=$stateBucket"

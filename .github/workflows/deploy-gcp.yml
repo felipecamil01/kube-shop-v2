@@ -42,6 +42,11 @@ on:
         required: true
         type: string
         default: "1.0.0"
+      image_repository:
+        description: "Optional Artifact Registry repository for prebuilt application images"
+        required: false
+        type: string
+        default: ""
       update_os:
         description: "Install OS security updates"
         required: true
@@ -62,6 +67,59 @@ on:
         required: false
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      run_mode:
+        required: false
+        type: string
+        default: deploy
+      environment:
+        required: false
+        type: string
+        default: demo
+      app_vm_name:
+        required: false
+        type: string
+        default: kubeshop-app
+      db_vm_name:
+        required: false
+        type: string
+        default: kubeshop-db
+      machine_type:
+        required: false
+        type: string
+        default: e2-micro
+      app_version:
+        required: false
+        type: string
+        default: "1.0.0"
+      image_repository:
+        required: false
+        type: string
+        default: ""
+      update_os:
+        required: false
+        type: boolean
+        default: false
+      extra_packages:
+        required: false
+        type: string
+        default: ""
+      destroy_confirmation:
+        required: false
+        type: string
+        default: ""
+      skip_final_backup:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      GCP_TF_STATE_BUCKET:
+        required: true
+      MONGO_ROOT_PASSWORD:
+        required: true
+      MONGO_APP_PASSWORD:
+        required: true
 
 concurrency:
   group: kubeshop-gcp-deployment
@@ -86,6 +144,7 @@ jobs:
       TF_VAR_db_vm_name: ${{ inputs.db_vm_name }}
       TF_VAR_machine_type: ${{ inputs.machine_type }}
       APP_VERSION: ${{ inputs.app_version }}
+      APP_IMAGE_REPOSITORY: ${{ inputs.image_repository }}
       UPDATE_OS: ${{ inputs.update_os }}
       EXTRA_PACKAGES: ${{ inputs.extra_packages }}
       TF_STATE_BUCKET: ${{ secrets.GCP_TF_STATE_BUCKET }}
@@ -105,6 +164,7 @@ jobs:
           RUN_MODE: ${{ inputs.run_mode }}
           DESTROY_CONFIRMATION: ${{ inputs.destroy_confirmation }}
           SKIP_FINAL_BACKUP: ${{ inputs.skip_final_backup }}
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
         run: |
           set -euo pipefail
           [[ "$APP_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::Invalid Docker image version."; exit 1; }
@@ -119,6 +179,13 @@ jobs:
           [[ -n "$TF_VAR_project_id" ]] || { echo "::error::Set repository variable GCP_PROJECT_ID."; exit 1; }
           [[ -n "$TF_STATE_BUCKET" ]] || { echo "::error::Set repository secret GCP_TF_STATE_BUCKET."; exit 1; }
           [[ -n "$GCP_WIF_PROVIDER" && -n "$GCP_DEPLOYER_SERVICE_ACCOUNT" ]] || { echo "::error::Set GCP_WIF_PROVIDER and GCP_DEPLOYER_SERVICE_ACCOUNT repository variables."; exit 1; }
+          if [[ -n "$IMAGE_REPOSITORY" ]]; then
+            expected_repository="${TF_VAR_region}-docker.pkg.dev/${TF_VAR_project_id}/kubeshop"
+            [[ "$RUN_MODE" == "deploy" && "$IMAGE_REPOSITORY" == "$expected_repository" ]] || {
+              echo "::error::Published images must use the configured KubeShop Artifact Registry repository and deploy mode."
+              exit 1
+            }
+          fi
           if [[ "$RUN_MODE" == "deploy" ]]; then
             [[ ${#MONGO_ROOT_PASSWORD} -ge 32 && ${#MONGO_APP_PASSWORD} -ge 32 ]] || { echo "::error::Set both MongoDB secrets to at least 32 characters."; exit 1; }
             [[ "$MONGO_ROOT_PASSWORD" != "$MONGO_APP_PASSWORD" ]] || { echo "::error::MongoDB root and app passwords must differ."; exit 1; }

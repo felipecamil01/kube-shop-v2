@@ -4,13 +4,19 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish tested images to Artifact Registry and deploy them"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && format('release-{0}', github.ref) || format('validate-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
 
 jobs:
   test:
@@ -35,3 +41,99 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      app_version: ${{ steps.release.outputs.app_version }}
+      image_repository: ${{ steps.release.outputs.image_repository }}
+    steps:
+      - name: Require the protected main branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || {
+            echo "::error::Application releases must be published from main."
+            exit 1
+          }
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud using Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Artifact Registry release
+        id: release
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GCP_PROJECT_ID" ]] || {
+            echo "::error::Set repository variable GCP_PROJECT_ID."
+            exit 1
+          }
+          [[ "$GCP_REGION" =~ ^[a-z][a-z0-9-]*[0-9]$ ]] || {
+            echo "::error::Set repository variable GCP_REGION to a valid GCP region."
+            exit 1
+          }
+          image_repository="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/kubeshop"
+          app_version="sha-${GITHUB_SHA}-run-${GITHUB_RUN_ATTEMPT}"
+          printf 'image_repository=%s\n' "$image_repository" >> "$GITHUB_OUTPUT"
+          printf 'app_version=%s\n' "$app_version" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate Docker to Artifact Registry
+        run: gcloud auth configure-docker "${{ vars.GCP_REGION || 'us-central1' }}-docker.pkg.dev" --quiet
+
+      - name: Build and publish application images
+        shell: bash
+        env:
+          IMAGE_REPOSITORY: ${{ steps.release.outputs.image_repository }}
+          APP_VERSION: ${{ steps.release.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            --file apps/backend/Dockerfile \
+            --tag "${IMAGE_REPOSITORY}/api:${APP_VERSION}" \
+            .
+          docker build --pull \
+            --file apps/frontend/Dockerfile \
+            --tag "${IMAGE_REPOSITORY}/frontend:${APP_VERSION}" \
+            .
+          docker push "${IMAGE_REPOSITORY}/api:${APP_VERSION}"
+          docker push "${IMAGE_REPOSITORY}/frontend:${APP_VERSION}"
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    needs: publish
+    uses: ./.github/workflows/deploy-gcp.yml
+    with:
+      run_mode: deploy
+      environment: demo
+      app_vm_name: kubeshop-app
+      db_vm_name: kubeshop-db
+      machine_type: e2-micro
+      app_version: ${{ needs.publish.outputs.app_version }}
+      update_os: false
+      extra_packages: ""
+      image_repository: ${{ needs.publish.outputs.image_repository }}
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write

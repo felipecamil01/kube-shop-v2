@@ -27,6 +27,7 @@ gcloud config set project "$project" --quiet
 gcloud services enable \
   cloudresourcemanager.googleapis.com \
   compute.googleapis.com \
+  artifactregistry.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   iap.googleapis.com \
@@ -35,6 +36,26 @@ gcloud services enable \
   sts.googleapis.com \
   storage.googleapis.com \
   --project "$project"
+
+if ! gcloud artifacts repositories describe kubeshop \
+  --project "$project" \
+  --location "$region" \
+  --quiet >/dev/null 2>&1; then
+  gcloud artifacts repositories create kubeshop \
+    --project "$project" \
+    --location "$region" \
+    --repository-format docker \
+    --description "KubeShop application release images"
+else
+  repository_format="$(gcloud artifacts repositories describe kubeshop \
+    --project "$project" \
+    --location "$region" \
+    --format='value(format)')"
+  if [[ "$repository_format" != "DOCKER" ]]; then
+    echo "Artifact Registry repository kubeshop exists but is not a Docker repository." >&2
+    exit 1
+  fi
+fi
 
 bucket_uri="gs://${state_bucket}"
 if ! gcloud storage buckets describe "$bucket_uri" --project "$project" --quiet >/dev/null 2>&1; then
@@ -105,12 +126,20 @@ gcloud iam service-accounts add-iam-policy-binding "$service_account" \
   --member "$principal" \
   --quiet
 
+gcloud artifacts repositories add-iam-policy-binding kubeshop \
+  --project "$project" \
+  --location "$region" \
+  --member "serviceAccount:${service_account}" \
+  --role roles/artifactregistry.admin \
+  --quiet
+
 printf '\nBootstrap complete. Configure these GitHub repository variables:\n'
 printf 'GCP_PROJECT_ID=%s\n' "$project"
 printf 'GCP_REGION=%s\n' "$region"
 printf 'GCP_ZONE=%s\n' "$zone"
 printf 'GCP_WIF_PROVIDER=projects/%s/locations/global/workloadIdentityPools/%s/providers/%s\n' "$project_number" "$pool" "$provider"
 printf 'GCP_DEPLOYER_SERVICE_ACCOUNT=%s\n' "$service_account"
+printf 'GCP_ARTIFACT_REGISTRY_REPOSITORY=%s-docker.pkg.dev/%s/kubeshop\n' "$region" "$project"
 printf '\nConfigure these GitHub repository secrets:\n'
 printf 'GCP_TF_STATE_BUCKET=%s\n' "$state_bucket"
 printf 'MONGO_ROOT_PASSWORD=<random value, at least 32 characters>\n'

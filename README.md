@@ -104,7 +104,9 @@ Para iniciar novamente, execute o comando do passo 5.
 
 ## Validação automática no GitHub
 
-O workflow **Validate KubeShop** roda automaticamente em cada push e pull request, além de poder ser iniciado manualmente em **Actions**. Ele instala as dependências, executa os testes da API e da interface e verifica o build do frontend. Essa validação não precisa de secrets, conta na nuvem ou configuração adicional no repositório.
+O workflow **Validate KubeShop** roda automaticamente em cada push e pull request, além de poder ser iniciado manualmente em **Actions**. No modo normal, instala as dependências, executa os testes da API e da interface e verifica o build do frontend, sem precisar de secrets ou acesso à nuvem.
+
+Para publicar uma versão, inicie manualmente **Validate KubeShop** na branch `main` e selecione `publish_release=true`. Só depois de testes e build aprovados o workflow publica as imagens versionadas no Artifact Registry e chama o workflow de deploy existente. Pushes e pull requests continuam apenas validando o código; não publicam nem implantam automaticamente.
 
 ## Deploy na Google Cloud
 
