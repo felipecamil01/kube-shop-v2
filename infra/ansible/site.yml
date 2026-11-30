@@ -419,6 +419,12 @@
         fail_msg: "Required deployment values are missing or invalid."
       no_log: true
 
+    - name: Remove Google Cloud CLI from the application VM
+      ansible.builtin.apt:
+        name: google-cloud-cli
+        state: absent
+        purge: true
+
     - name: Validate optional package names
       ansible.builtin.assert:
         that:
@@ -444,25 +450,46 @@
         update_cache: true
         cache_valid_time: 3600
 
-    - name: Configure Google Cloud CLI package source key for Artifact Registry
+    - name: Create Artifact Registry credential helper directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /var/cache/kubeshop
+        - /usr/local/lib/docker-credential-gcr/2.1.29
+      when: app_image_repository | length > 0
+
+    - name: Download pinned Artifact Registry credential helper
       ansible.builtin.get_url:
-        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
-        dest: /usr/share/keyrings/cloud.google.asc
+        url: https://github.com/GoogleCloudPlatform/docker-credential-gcr/releases/download/v2.1.29/docker-credential-gcr_linux_amd64-2.1.29.tar.gz
+        dest: /var/cache/kubeshop/docker-credential-gcr_linux_amd64-2.1.29.tar.gz
+        checksum: sha256:9e676f2233b93e763276101dd8530e634aebf5d31d5581f64e7ffa978aefa0d8
+        owner: root
+        group: root
         mode: "0644"
       when: app_image_repository | length > 0
 
-    - name: Configure Google Cloud CLI package source for Artifact Registry
-      ansible.builtin.apt_repository:
-        repo: "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main"
-        filename: google-cloud-sdk
-        state: present
+    - name: Extract Artifact Registry credential helper
+      ansible.builtin.unarchive:
+        src: /var/cache/kubeshop/docker-credential-gcr_linux_amd64-2.1.29.tar.gz
+        dest: /usr/local/lib/docker-credential-gcr/2.1.29
+        remote_src: true
+        include:
+          - docker-credential-gcr
+        creates: /usr/local/lib/docker-credential-gcr/2.1.29/docker-credential-gcr
       when: app_image_repository | length > 0
 
-    - name: Install Google Cloud CLI for Artifact Registry image pulls
-      ansible.builtin.apt:
-        name: google-cloud-cli
-        state: present
-        update_cache: true
+    - name: Install Artifact Registry credential helper
+      ansible.builtin.copy:
+        src: /usr/local/lib/docker-credential-gcr/2.1.29/docker-credential-gcr
+        dest: /usr/local/bin/docker-credential-gcr
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
       when: app_image_repository | length > 0
 
     - name: Install user-selected host packages
@@ -557,11 +584,9 @@
     - name: Configure Docker credential helper for Artifact Registry
       ansible.builtin.command:
         argv:
-          - gcloud
-          - auth
+          - /usr/local/bin/docker-credential-gcr
           - configure-docker
-          - "{{ artifact_registry_hostname }}"
-          - --quiet
+          - "--registries={{ artifact_registry_hostname }}"
       changed_when: false
       when: app_image_repository | length > 0
 
